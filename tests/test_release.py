@@ -1,5 +1,8 @@
 """Local release guard tests. Never start Xcode, use credentials, or contact Apple."""
 from contextlib import redirect_stdout
+import base64
+from datetime import datetime, timedelta, timezone
+import hashlib
 import io
 from pathlib import Path
 import os
@@ -7,6 +10,7 @@ import sys
 import tempfile
 import plistlib
 import unittest
+import uuid
 from unittest.mock import patch
 import importlib.util
 
@@ -96,21 +100,137 @@ class Tests(unittest.TestCase):
                          "Apple export failed. [CLOUD_SIGNING_ACCESS] Xcode reports a cloud signing access error. "
                          "[PROFILE] Check the distribution profile for this bundle.")
 
-    def test_no_keys_left_on_export_failure(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            fixture = ("A" * 10, "B" * 10, "00000000-0000-0000-0000-000000000000", "placeholder")
-            with self.assertRaises(RuntimeError):
-                with release.signing_inputs(tmp, fixture) as cmd:
-                    file = Path(cmd[cmd.index("-authenticationKeyPath") + 1])
-                    self.assertEqual(file.stat().st_mode & 0o777, 0o600)
-                    self.assertNotIn(fixture[-1], cmd)
-                    config = plistlib.loads(Path(cmd[cmd.index("-exportOptionsPlist") + 1]).read_bytes())
-                    self.assertIs(config["testFlightInternalTestingOnly"], True)
-                    self.assertIs(config["manageAppVersionAndBuildNumber"], False)
-                    self.assertEqual(config["method"], "app-store-connect")
-                    self.assertEqual(config["destination"], "upload")
-                    raise RuntimeError("simulated failure")
-            self.assertEqual(list(Path(tmp).iterdir()), [])
+    def test_manual_credentials_required_before_export(self):
+        keys = release.SIGNING_KEYS
+        env = dict(zip(keys, [base64.b64encode(b"example").decode(), " with spaces ", "YWJj"]))
+        self.assertEqual(release.parse_assets(env), (b"example", " with spaces ", b"abc"))
+        for key in keys:
+            with self.subTest(key=key), self.assertRaises(SystemExit):
+                release.parse_assets(dict(env, **{key: ""}))
+        for key in (keys[0], keys[2]):
+            with self.assertRaises(SystemExit):
+                release.parse_assets(dict(env, **{key: "bad encoding!"}))
+
+    def test_workflow_limits_apple_secrets_to_upload_step(self):
+        workflow = (ROOT / ".github/workflows/testflight.yml").read_text()
+        before, final = workflow.split("      - name: Sign and upload to internal TestFlight")
+        self.assertNotIn("secrets.", before)
+        self.assertIn("environment: testflight", before)
+        self.assertIn("github.ref == 'refs/heads/main'", before)
+        self.assertIn("github.actor == github.repository_owner", before)
+        self.assertIn("workflow_dispatch:", before)
+        self.assertNotIn("push:", before)
+        self.assertNotIn("pull_request", before)
+        self.assertNotIn("      - name:", final)
+        names = release.KEYS + release.SIGNING_KEYS
+        for name in names:
+            self.assertIn(name + ": ${{ secrets." + name + " }}", final)
+        self.assertEqual(final.count("secrets."), len(names))
+        self.assertIn("python3 -I scripts/testflight.py --upload", final)
+
+    def test_preflight_scrubs_apple_secrets_from_subprocess_environment(self):
+        names = release.KEYS + release.SIGNING_KEYS
+        def check_env():
+            self.assertTrue(set(names).isdisjoint(os.environ))
+        env = {key: "placeholder" for key in names}
+        env.update(IOS_BUILD_NUMBER=build, IOS_BUNDLE_ID=bundle, IOS_VERSION=version)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(release, "ARCHIVE", Path(tmp)), \
+                patch.object(release, "verify_xcode", side_effect=check_env) as verify, \
+                patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", ["testflight.py"]), \
+                redirect_stdout(io.StringIO()):
+            (Path(tmp) / "Info.plist").write_bytes(plistlib.dumps({"ApplicationProperties": target}))
+            release.main()
+            verify.assert_called_once()
+
+    def profile(self):
+        return {
+            "UUID": str(uuid.uuid4()).upper(),
+            "ApplicationIdentifierPrefix": ["P" * 10],
+            "Entitlements": {"application-identifier": "P" * 10 + "." + bundle,
+                             "get-task-allow": False, "beta-reports-active": True},
+            "TeamIdentifier": ["A" * 10],
+            "Platform": ["iOS"],
+            "ExpirationDate": datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(days=2),
+            "DeveloperCertificates": [b"mock-leaf"],
+        }
+
+    def test_profile_must_be_for_this_team_app_and_distribution_type(self):
+        good = self.profile()
+        for key, value in [
+            ("TeamIdentifier", ["Z" * 10]), ("ApplicationIdentifierPrefix", ["X" * 10]),
+            ("UUID", "../../bad"), ("ExpirationDate", datetime(2001, 1, 1)), ("Platform", ["OSX"]),
+            ("DeveloperCertificates", [b"x", b"y"]), ("ProvisionsAllDevices", True),
+            ("ProvisionedDevices", ["test"]), ("Entitlements", {}),
+        ]:
+            with self.subTest(key=key), self.assertRaises(SystemExit):
+                release.profile_info(plistlib.dumps({**good, key: value}), "A" * 10, bundle)
+        for key, value in [("application-identifier", "P" * 10 + ".*"), ("get-task-allow", True),
+                           ("beta-reports-active", False), ("com.apple.developer.team-identifier", "B" * 10)]:
+            bad = {**good, "Entitlements": {**good["Entitlements"], key: value}}
+            with self.subTest(key=key), self.assertRaises(SystemExit):
+                release.profile_info(plistlib.dumps(bad), "A" * 10, bundle)
+        with self.assertRaises(SystemExit):
+            release.profile_info(b"not a plist", "A" * 10, bundle)
+
+    def test_manual_signing_and_cleanup(self):
+        fixture = ("A" * 10, "B" * 10, "00000000-0000-0000-0000-000000000000", "placeholder")
+        profile = self.profile()
+        finger = hashlib.sha1(b"mock-leaf", usedforsecurity=False).hexdigest().upper()
+        for case in ("failure during export", "wrong identity", "password rejected", "existing profile"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                calls = []
+                home = Path(tmp) / "home"
+                home.mkdir()
+                def fake(reason, action, *args):
+                    calls.append((action, args))
+                    if action == "cms":
+                        return plistlib.dumps(profile)
+                    if action == "list-keychains" and "-s" not in args:
+                        return b'"/original path/login.keychain-db"'
+                    if action == "import" and case == "password rejected":
+                        raise SystemExit(reason)
+                    if action == "find-identity":
+                        value = "0" * 40 if case == "wrong identity" else finger
+                        return ('1) ' + value + ' "Apple Distribution: Fixture"').encode()
+                    return b""
+                installed = home / "Library/Developer/Xcode/UserData/Provisioning Profiles" / (
+                    profile["UUID"] + ".mobileprovision")
+                if case == "existing profile":
+                    installed.parent.mkdir(parents=True)
+                    installed.write_bytes(b"original")
+                with patch.object(release, "security", side_effect=fake), patch.object(Path, "home", return_value=home), \
+                        self.assertRaises(RuntimeError if case == "failure during export" else SystemExit):
+                    with release.signing_inputs(tmp, fixture, (b"example", "password", b"raw-profile"), bundle) as cmd:
+                        self.assertEqual(case, "failure during export")
+                        key = Path(cmd[cmd.index("-authenticationKeyPath") + 1])
+                        self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+                        self.assertNotIn(fixture[-1], cmd)
+                        self.assertNotIn("-allowProvisioningUpdates", cmd)
+                        self.assertEqual(installed.read_bytes(), b"raw-profile")
+                        config = plistlib.loads(Path(cmd[cmd.index("-exportOptionsPlist") + 1]).read_bytes())
+                        self.assertIs(config["testFlightInternalTestingOnly"], True)
+                        self.assertIs(config["manageAppVersionAndBuildNumber"], False)
+                        self.assertEqual(config["method"], "app-store-connect")
+                        self.assertEqual(config["destination"], "upload")
+                        self.assertEqual(config["signingStyle"], "manual")
+                        self.assertEqual(config["signingCertificate"], finger)
+                        self.assertEqual(config["provisioningProfiles"], {bundle: profile["UUID"]})
+                        raise RuntimeError("simulated export failure")
+                if case == "existing profile":
+                    self.assertEqual(installed.read_bytes(), b"original")
+                else:
+                    self.assertFalse(installed.exists())
+                self.assertEqual(list(Path(tmp).iterdir()), [home])
+                self.assertEqual(calls[-2][0], "delete-keychain")
+                self.assertEqual(calls[-1], ("list-keychains", ("-d", "user", "-s", "/original path/login.keychain-db")))
+
+    def test_security_failures_never_print_stderr_or_arguments(self):
+        with patch.object(release.subprocess, "run") as call:
+            call.return_value.returncode = 1
+            call.return_value.stderr = b"private"
+            with self.assertRaises(SystemExit) as stopped:
+                release.security("Import failed", "import", "-P", "mock-password")
+            self.assertEqual(str(stopped.exception), "Import failed")
 
     def test_device_only_and_no_signing_material(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(archive.subprocess, "run") as lipo:

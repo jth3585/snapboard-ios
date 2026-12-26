@@ -1,10 +1,16 @@
 """Internal TestFlight only. No credentials are used for archive or preflight."""
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
+from datetime import datetime, timezone
 from pathlib import Path
 import argparse
+import base64
+import binascii
+import hashlib
 import os
 import plistlib
 import re
+import secrets
+import shlex
 import subprocess
 import tempfile
 import uuid
@@ -12,18 +18,23 @@ import uuid
 ARCHIVE = Path("DerivedData/App.xcarchive")
 KEYS = ("APPLE_TEAM_ID", "ASC_KEY_ID", "ASC_ISSUER_ID", "ASC_PRIVATE_KEY")
 
+SIGNING_KEYS = ("IOS_DISTRIBUTION_P12_BASE64", "IOS_DISTRIBUTION_P12_PASSWORD",
+                "IOS_APP_STORE_PROFILE_BASE64")
+
 
 def check(condition, reason):
     if not condition:
         raise SystemExit(reason)
 
 
-def export_options(team):
+def export_options(team, bundle, identity, profile_id):
     return {
         "teamID": team,
         "method": "app-store-connect",
         "destination": "upload",
-        "signingStyle": "automatic",
+        "signingStyle": "manual",
+        "signingCertificate": identity,
+        "provisioningProfiles": {bundle: profile_id},
         "testFlightInternalTestingOnly": True,
         "manageAppVersionAndBuildNumber": False,
         "uploadSymbols": True,
@@ -64,22 +75,124 @@ def parse_credentials(env):
     return team, key_id, issuer, pem
 
 
+def parse_assets(env):
+    missing = [k for k in SIGNING_KEYS if not env.get(k)]
+    check(not missing, "Missing environment secrets: " + ", ".join(missing))
+    p12_key, password_key, profile_key = SIGNING_KEYS
+
+    def decode(name):
+        try:
+            data = base64.b64decode("".join(env[name].split()), validate=True)
+        except (ValueError, binascii.Error):
+            raise SystemExit("Invalid Base64 in " + name) from None
+        check(data, "Empty signing file in " + name)
+        return data
+
+    password = env[password_key]
+    check(not any(c in password for c in "\x00\r\n"), "Check the P12 password for unexpected line breaks.")
+    return decode(p12_key), password, decode(profile_key)
+
+
+def profile_info(raw, team, bundle):
+    try:
+        profile = plistlib.loads(raw)
+        entitlements = profile["Entitlements"]
+        identifier = str(uuid.UUID(profile["UUID"])).upper()
+        expires = profile["ExpirationDate"]
+        certs = profile["DeveloperCertificates"]
+        prefixes = profile["ApplicationIdentifierPrefix"]
+        teams = profile["TeamIdentifier"]
+        platforms = profile["Platform"]
+        check(isinstance(entitlements, dict) and isinstance(expires, datetime) and
+              all(isinstance(x, list) for x in [teams, prefixes, platforms, certs]), "Malformed iOS profile.")
+    except Exception:
+        raise SystemExit("Could not read the provisioning profile.") from None
+    check(expires.replace(tzinfo=timezone.utc) > datetime.now(timezone.utc), "Provisioning profile expired.")
+    check(teams == [team] and entitlements.get("com.apple.developer.team-identifier", team) == team,
+          "Profile team does not match APPLE_TEAM_ID.")
+    # Older Apple accounts can have an App ID prefix distinct from their Team ID.
+    check(any(isinstance(prefix, str) and re.fullmatch("[A-Z0-9]{10}", prefix)
+              and entitlements.get("application-identifier") == prefix + "." + bundle
+              for prefix in prefixes), "Profile bundle ID does not match the app.")
+    check("iOS" in platforms and "ProvisionedDevices" not in profile and not profile.get("ProvisionsAllDevices")
+          and entitlements.get("get-task-allow") is False and entitlements.get("beta-reports-active") is True,
+          "Use an iOS App Store Connect distribution profile.")
+    check(len(certs) == 1 and isinstance(certs[0], bytes) and certs[0],
+          "Expected one distribution certificate in the profile.")
+    # This is the identity selector used by security find-identity and Xcode.
+    fingerprint = hashlib.sha1(certs[0], usedforsecurity=False).hexdigest().upper()
+    return identifier, fingerprint
+
+
+def security(reason, *args):
+    # Keep command arguments, certificate names, paths and raw command output out of public logs.
+    try:
+        proc = subprocess.run(["/usr/bin/security", *args], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=45)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        raise SystemExit(reason) from None
+    check(proc.returncode == 0, reason)
+    return proc.stdout
+
+
+def private_file(path, data):
+    path.touch(mode=0o600, exist_ok=False)
+    path.write_bytes(data)
+
+
 @contextmanager
-def signing_inputs(temp, credentials):
+def signing_inputs(temp, credentials, assets, bundle):
     team, key_id, issuer, pem = credentials
-    with tempfile.TemporaryDirectory(prefix="ios-export-", dir=temp) as folder:
+    p12, password, provision = assets
+    with tempfile.TemporaryDirectory(prefix="ios-export-", dir=temp) as folder, ExitStack() as cleanup:
         root = Path(folder)
+        source = root / "app.mobileprovision"
+        private_file(source, provision)
+        decoded = security("Cannot decode the Apple profile.", "cms", "-D", "-i", str(source))
+        profile_id, identity = profile_info(decoded, team, bundle)
+        cert = root / "identity.p12"
+        private_file(cert, p12)
+        keychain = str(root / "build.keychain-db")
+        unlock = secrets.token_hex(32)
+        previous = shlex.split(security("Cannot read the keychain search list.",
+                                        "list-keychains", "-d", "user").decode())
+        check(previous, "No user keychain search list.")
+        cleanup.callback(security, "Cannot restore the keychain search list.",
+                         "list-keychains", "-d", "user", "-s", *previous)
+        security("Cannot create temporary keychain.", "create-keychain", "-p", unlock, keychain)
+        cleanup.callback(security, "Cannot remove temporary keychain.", "delete-keychain", keychain)
+        security("Cannot unlock temporary keychain.", "unlock-keychain", "-p", unlock, keychain)
+        security("P12 import failed. Verify the certificate, private key, password and file format.",
+                 "import", str(cert), "-k", keychain, "-f", "pkcs12", "-P", password,
+                 "-T", "/usr/bin/codesign")
+        cert.unlink()
+        security("Cannot enable codesign for the temporary keychain.", "set-key-partition-list",
+                 "-S", "apple-tool:,apple:,codesign:", "-s", "-k", unlock, keychain)
+        security("Cannot select temporary keychain.", "list-keychains", "-d", "user", "-s",
+                 keychain, *previous)
+        identities = security("Cannot check signing identities.", "find-identity", "-v", "-p",
+                              "codesigning", keychain).decode(errors="replace")
+        check(re.search(r'\b' + identity + r'\s+"(?:Apple|iPhone|iOS) Distribution:', identities),
+              "No valid distribution identity matching the profile. Check P12, expiry and trust.")
+        directory = Path.home() / "Library/Developer/Xcode/UserData/Provisioning Profiles"
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        installed = directory / (profile_id + ".mobileprovision")
+        # Never replace a profile already on the machine.
+        try:
+            installed.touch(mode=0o600, exist_ok=False)
+        except FileExistsError:
+            raise SystemExit("A profile with that UUID already exists on the runner.") from None
+        cleanup.callback(installed.unlink, missing_ok=True)
+        installed.write_bytes(provision)
         key = root / ("AuthKey_" + key_id + ".p8")
-        key.touch(mode=0o600, exist_ok=False)
-        key.write_text(pem + "\n", encoding="ascii")
+        private_file(key, pem.encode())
         plist = root / "ExportOptions.plist"
-        plist.write_bytes(plistlib.dumps(export_options(team)))
+        private_file(plist, plistlib.dumps(export_options(team, bundle, identity, profile_id)))
         yield [
             "/usr/bin/xcodebuild", "-exportArchive",
             "-archivePath", str(ARCHIVE.resolve()),
             "-exportPath", str(root / "export"),
             "-exportOptionsPlist", str(plist),
-            "-allowProvisioningUpdates",
             "-authenticationKeyPath", str(key),
             "-authenticationKeyID", key_id,
             "-authenticationKeyIssuerID", issuer,
@@ -90,7 +203,7 @@ def verify_xcode():
     result = subprocess.run(["/usr/bin/xcodebuild", "-help"], stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, check=True)
     for option in ["app-store-connect", "testFlightInternalTestingOnly", "-authenticationKeyIssuerID",
-                   "-authenticationKeyPath", "-allowProvisioningUpdates"]:
+                   "-authenticationKeyPath", "-authenticationKeyID"]:
         check(option in result.stdout, "Xcode is missing a required option: " + option)
 
 
@@ -150,7 +263,7 @@ def main():
     parser.add_argument("--upload", action="store_true")
     args = parser.parse_args()
     env = dict(os.environ)
-    for key in KEYS:
+    for key in KEYS + SIGNING_KEYS:
         os.environ.pop(key, None)
     verify_xcode()
     properties = plistlib.loads((ARCHIVE / "Info.plist").read_bytes())["ApplicationProperties"]
@@ -159,7 +272,10 @@ def main():
         print("Archive and Xcode preflight passed. No signing or upload attempted.")
         return
     release_guard(env)
-    with signing_inputs(env["RUNNER_TEMP"], parse_credentials(env)) as command:
+    check(env.get("RUNNER_ENVIRONMENT") == "github-hosted", "Use the hosted macOS runner.")
+    with signing_inputs(env["RUNNER_TEMP"], parse_credentials(env), parse_assets(env),
+                        env["IOS_BUNDLE_ID"]) as command:
+        print("Manual distribution identity and App Store profile matched.", flush=True)
         # Do not stream Xcode distribution logs or upload an IPA/log artifact from a public repository.
         result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, errors="replace")
