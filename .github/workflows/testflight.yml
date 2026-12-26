@@ -1,0 +1,56 @@
+name: TestFlight internal
+on:
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        description: 'Type TESTFLIGHT to sign and upload for internal testers only'
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: testflight-internal
+  cancel-in-progress: false
+jobs:
+  upload:
+    if: >-
+      github.event.repository.visibility == 'public' &&
+      github.event.repository.private == false &&
+      github.event.repository.fork == false &&
+      github.ref == 'refs/heads/main' &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      github.run_attempt == '1' &&
+      inputs.confirmation == 'TESTFLIGHT'
+    environment: testflight
+    runs-on: macos-26-intel
+    timeout-minutes: 20
+    env:
+      IOS_BUILD_NUMBER: ${{ github.run_number }}
+      IOS_BUNDLE_ID: app.snapboard.mobile
+      IOS_VERSION: '1.0.5'
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Select Xcode
+        run: bash scripts/select-xcode.sh
+      - name: Build without signing credentials
+        run: |
+          npm ci --ignore-scripts --no-fund --no-audit
+          npm run sync:ios
+          npm run check:ios
+          bash scripts/archive-ios.sh
+          python3 -I scripts/testflight.py
+      - name: Sign and upload to internal TestFlight
+        env:
+          CONFIRM_INTERNAL: ${{ inputs.confirmation }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: python3 -I scripts/testflight.py --upload

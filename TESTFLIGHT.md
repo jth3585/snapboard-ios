@@ -1,0 +1,47 @@
+# SnapBoard 내부 TestFlight 준비
+
+목표는 본인 아이폰에서 **TestFlight로 설치**하는 것입니다. 이 절차는 외부 베타 배포나 앱스토어 심사 제출을 하지 않습니다. 기존 Safari 연결은 설치를 마칠 때까지 유지하세요.
+
+## 1. 앱 등록
+
+- [Apple Developer → Identifiers](https://developer.apple.com/account/resources/identifiers/list)에서 **+ → App IDs → App**을 선택합니다. Explicit 번들 ID는 프로젝트와 같은 `app.snapboard.mobile`을 사용합니다. 새 앱을 등록하는 경우 별도 기능을 켤 필요가 없습니다.
+- [App Store Connect → 나의 앱](https://appstoreconnect.apple.com/apps)에서 **+ → 신규 앱**을 선택합니다. iOS, 앱 이름, 한국어, 등록한 번들 ID를 선택하고 팀 내에서 고유한 SKU를 입력합니다. 예시로 `snapboard-ios-001`을 쓸 수 있습니다.
+- 다른 ID로 등록했다면 먼저 Xcode 프로젝트, `capacitor.config.json`, 기기용 빌드와 TestFlight 워크플로의 `IOS_BUNDLE_ID`를 일치시킵니다. 첫 업로드 후에는 같은 앱 레코드에서 번들 ID를 변경할 수 없습니다.
+
+## 2. 업로드 권한 보호
+
+저장소의 **Settings → Environments → New environment**를 열고 이름을 `testflight`로 만듭니다.
+
+1. **Required reviewers**에 저장소 소유자인 본인을 지정합니다. 1인 팀이라면 본인이 실행한 작업도 검토할 수 있어야 합니다.
+2. **Deployment branches and tags → Selected branches and tags → Add deployment branch or tag rule**에서 **Branch**와 `main`을 지정합니다. 태그에는 허용하지 않습니다.
+3. 보호 규칙을 저장합니다. 일반 저장소 Secrets, Variables, 이슈, Actions의 실행 입력란에 키를 올리지 마세요. 보호 설정을 마친 후에만 해당 환경의 **Environment secrets**를 사용합니다.
+
+## 3. Apple 인증 자료
+
+[App Store Connect → 사용자 및 액세스 → 통합](https://appstoreconnect.apple.com/access/integrations/api)에서 **App Store Connect API**를 확인합니다. 처음이라면 계정 소유자의 접근 신청과 Apple 승인이 필요할 수 있습니다. 이미 신청 중이면 승인을 기다립니다.
+
+자동 서명 방식에는 앱 업로드와 서명에 필요한 권한이 있는 **팀 API 키**를 사용합니다. 팀 키는 역할 범위 내에서 팀 전체 앱에 적용됩니다. 기존의 광범위한 관리 키를 재사용하지 마세요. 별도 키를 만들고, 권한 부여가 적절한지 판단하기 어렵다면 여기서 멈추고 팀 관리자와 확인하세요. 개인용 API 키나 APNs 키는 이 워크플로와 호환되지 않습니다.
+
+| testflight 환경의 비밀값 이름 | 입력 위치와 내용 |
+|---|---|
+| `APPLE_TEAM_ID` | [Apple Developer 계정](https://developer.apple.com/account)의 멤버십 정보에 있는 10자리 Team ID |
+| `ASC_ISSUER_ID` | App Store Connect API의 Team Keys 화면에 있는 Issuer ID |
+| `ASC_KEY_ID` | 사용할 팀 키의 Key ID |
+| `ASC_PRIVATE_KEY` | 발급받은 .p8 파일 전체를 처음과 마지막 줄까지 줄바꿈 그대로 입력 |
+
+키는 Apple에서 한 번만 다운로드할 수 있습니다. 원본을 안전하게 보관하고 채팅, 저장소 파일, 스크린샷으로 공유하지 마세요. 승인한 업로드 동안 GitHub 호스팅 실행기가 이 키를 사용합니다. 키를 잘못 공유했다면 Apple에서 폐기하세요. 더 이상 사용하지 않을 때에는 GitHub의 해당 환경에서도 삭제합니다.
+
+## 4. 실행 및 확인
+
+1. **Actions → iOS device archive**의 성공 여부를 먼저 확인합니다. 이 과정은 서명과 업로드를 하지 않습니다.
+2. 저장소 소유자가 **Actions → TestFlight internal → Run workflow**에서 `main`을 선택합니다. 입력란에는 `TESTFLIGHT`만 입력합니다. 자격 증명을 입력하지 않습니다.
+3. 승인 요청이 표시되면 **Review deployments**에서 커밋과 워크플로, 서명 코드를 확인한 뒤 `testflight`를 승인합니다. 신뢰하지 않는 변경이 포함된 실행은 승인하지 마세요.
+4. Xcode는 자동 서명과 내부 테스트 전용 업로드를 시도합니다. 자동 서명 과정에서 Xcode가 Apple 팀의 인증서와 프로비저닝 프로파일을 생성하거나 갱신할 수 있습니다. 서명 권한이 부족하면 업로드가 실패할 수 있습니다. 오류가 나면 계정의 계약 상태와 서명 권한부터 확인합니다. 실패한 실행은 재실행 대신 **Run workflow**로 새로 시작해야 새 빌드 번호가 발급됩니다.
+5. [App Store Connect](https://appstoreconnect.apple.com/apps)에서 앱의 **TestFlight** 탭을 엽니다. Apple 처리가 완료된 뒤 필요한 수출 규정 관련 질문에 직접 답하고, 내부 테스트 그룹에 본인의 계정과 빌드를 추가합니다. 외부 테스터에게는 배포되지 않습니다.
+6. 아이폰에서 [TestFlight](https://apps.apple.com/app/testflight/id899247664)를 열고 초대를 수락한 뒤 설치합니다. 앱을 처음 열면 태블릿과 같은 HTTPS 릴레이 주소를 저장하세요. Safari의 저장 공간은 앱으로 자동 이전되지 않습니다. 미수신 사진을 모두 받은 뒤에만 태블릿의 기기 교체를 진행합니다.
+
+## 점검 기준
+
+일반 푸시와 PR은 Apple 업로드를 시작하지 않습니다. 공개 저장소의 표준 macOS 실행기를 사용합니다. 빌드 결과나 서명 로그를 공개 아티팩트로 올리지 않습니다. 내부 업로드와 설치 가능 여부는 서로 다른 단계이며, Apple의 처리 완료 상태를 별도로 확인해야 합니다.
+
+[Apple의 팀 키 관리 방법](https://developer.apple.com/help/app-store-connect/get-started/app-store-connect-api/) · [클라우드 관리 인증서](https://developer.apple.com/help/account/certificates/cloud-managed-certificates/) · [내부 테스터 안내](https://developer.apple.com/help/app-store-connect/test-a-beta-version/add-internal-testers/)
