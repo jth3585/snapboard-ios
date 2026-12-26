@@ -59,6 +59,43 @@ class Tests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             release.parse_credentials({})
 
+    def test_export_does_not_infer_role_from_numbers_or_permissions(self):
+        for line in ("[time 12:07:59.403] /tmp/401/Export.xcdistributionlogs",
+                     "error: exportArchive unknown error in project 440312",
+                     "permissions file in /tmp/permissions"):
+            with self.subTest(line=line):
+                self.assertIn("[UNCLASSIFIED]", release.export_failure(line))
+        for line in ('HTTP/2 403', 'statusCode: 403', '{"status":"403"}', 'Forbidden'):
+            with self.subTest(line=line):
+                result = release.export_failure(line)
+                self.assertIn("[ACCESS_DENIED]", result)
+                self.assertNotIn("[CLOUD_SIGNING_ACCESS]", result)
+
+    def test_export_identifies_separate_xcode_signals(self):
+        for line, code in (
+            ("You haven't been given access to cloud-managed distribution certificates.", "CLOUD_SIGNING_ACCESS"),
+            ("HTTP/1.1 401", "AUTHENTICATION"),
+            ("PLA Update available", "AGREEMENT"),
+            ("No Account for Team 'placeholder'", "TEAM"),
+            ("No profiles for 'example' were found", "PROFILE"),
+            ('No signing certificate "iOS Distribution" found', "CERTIFICATE"),
+            ("No suitable application records were found", "APP_RECORD"),
+            ("Redundant Binary Upload", "VERSION"),
+            ("open /tmp/example: Permission denied", "FILESYSTEM"),
+        ):
+            with self.subTest(code=code):
+                result = release.export_failure("error: exportArchive " + line)
+                self.assertIn("[" + code + "]", result)
+                self.assertEqual(result.count("["), 1)
+
+    def test_export_only_emits_fixed_hints_and_keeps_multiple_errors(self):
+        output = ("error: exportArchive Cloud signing permission error\n"
+                  "error: exportArchive No profiles for 'private-bundle' were found\n"
+                  "::warning::private-text\nowner@example.invalid\n/tmp/secret-data\n")
+        self.assertEqual(release.export_failure(output),
+                         "Apple export failed. [CLOUD_SIGNING_ACCESS] Xcode reports a cloud signing access error. "
+                         "[PROFILE] Check the distribution profile for this bundle.")
+
     def test_no_keys_left_on_export_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             fixture = ("A" * 10, "B" * 10, "00000000-0000-0000-0000-000000000000", "placeholder")

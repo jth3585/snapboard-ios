@@ -94,6 +94,57 @@ def verify_xcode():
         check(option in result.stdout, "Xcode is missing a required option: " + option)
 
 
+def export_failure(output):
+    """Return fixed messages only. An export can have several related errors."""
+    # Numbers in timestamps, request IDs and paths are not HTTP status codes.
+    status = r"""\b(?:HTTP(?:/\d(?:\.\d)?)?|status(?:\s*code)?)\b["'\s:=]+"""
+    signals = (
+        ("AGREEMENT", r"program license agreement|PLA update|pending agreement|"
+         r"(?:accept|agree to|sign|expired|missing).{0,60}\b(?:agreement|contract)\b",
+         "Check pending agreements with the account holder."),
+        ("CLOUD_SIGNING_ACCESS", r"cloud[- ]signing permission error|"
+         r"(?:not (?:allowed|authorized)|no access|haven.t been given access|do not have access|"
+         r"don.t have (?:access|permission)|lack.{0,12}permission).{0,90}"
+         r"cloud[- ](?:managed (?:Apple )?distribution certificates?|signing)|"
+         r"(?:no permission|not authorized|do not have permission|don.t have permission).{0,40}cloud[- ]sign\b",
+         "Xcode reports a cloud signing access error."),
+        ("TEAM", r"no account for team|could not find (?:a )?team|team .{0,60}not found|"
+         r"requires a development team|no team (?:found|provided)|not a member of (?:the )?team",
+         "Check the selected Apple team and the key's team."),
+        ("AUTHENTICATION", status + r"401\b|\b401 unauthorized\b|invalid api key|"
+         r"authentication (?:failed|error|credentials are missing)|unable to authenticate|"
+         r"(?:invalid|expired) (?:issuer|token)|\bunauthorized\b",
+         "Check the issuer, key ID and matching private key."),
+        ("PROFILE", r"no (?:provisioning )?profiles? (?:for|found|matching)|"
+         r"provisioning profile.{0,120}(?:doesn.t|expired|invalid|not found|missing|does not)|"
+         r"requires a provisioning profile|(?:create|generate|download|find) (?:an? )?.{0,45}provisioning profile",
+         "Check the distribution profile for this bundle."),
+        ("CERTIFICATE", r"""no (?:signing |distribution )?certificate (?:for|found|matching|["'])|"""
+         r"(?:missing|invalid|expired) (?:signing |distribution )?certificate|"
+         r"certificate.{0,80}(?:has expired|has been revoked|not found)|"
+         r"(?:create|generate|issue) (?:an? )?(?:Apple )?distribution certificate",
+         "Check the distribution signing certificate."),
+        ("APP_RECORD", r"no suitable application|app record.{0,70}(?:missing|not found)|"
+         r"bundle (?:identifier|id)\b.{0,100}(?:invalid|not available|cannot be registered|not found|mismatch)|"
+         r"failed to register bundle",
+         "Check the app record and bundle ID."),
+        ("VERSION", r"redundant binary|bundle version.{0,100}(?:higher|already|invalid)|"
+         r"version number|previously used build|build.{0,50}already been used",
+         "Check the marketing version and build number."),
+        ("FILESYSTEM", r"NSPOSIXErrorDomain Code=13\b|\b(?:errno 13|open|write|mkdir|file)\b.{0,80}permission denied",
+         "Check local file permissions on the runner."),
+        ("ACCESS_DENIED", status + r"403\b|\bforbidden\b|not authori[sz]ed|"
+         r"(?:do not|don.t) have (?:permission|access to the requested resource)|"
+         r"insufficient (?:privileges|permissions)|request is not allowed",
+         "Access was denied. The required role is unknown."),
+    )
+    messages = [f"[{code}] {hint}" for code, pattern, hint in signals
+                if re.search(pattern, output, re.I)]
+    if not messages:
+        messages.append("[UNCLASSIFIED] Check the build status in App Store Connect.")
+    return "Apple export failed. " + " ".join(messages)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--upload", action="store_true")
@@ -110,20 +161,10 @@ def main():
     release_guard(env)
     with signing_inputs(env["RUNNER_TEMP"], parse_credentials(env)) as command:
         # Do not stream Xcode distribution logs or upload an IPA/log artifact from a public repository.
-        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, errors="replace")
         if result.returncode:
-            patterns = [
-                (r"authentication|unauthorized|invalid api key|401", "Check API key and issuer IDs."),
-                (r"forbidden|permission|not authorized|403", "Check signing access for the Apple team."),
-                (r"no profiles|provisioning profile|certificate|cloud.sign", "Check automatic signing and profiles."),
-                (r"bundle identifier|no suitable application|app record", "Check the app record and bundle ID."),
-                (r"version number|already been used|redundant binary", "Check the marketing version and build number."),
-                (r"agreement|contract", "Check pending Apple agreements."),
-            ]
-            for pattern, message in patterns:
-                if re.search(pattern, result.stdout, re.I):
-                    raise SystemExit("Apple export failed. " + message)
-            raise SystemExit("Apple export failed. Check App Store Connect for the build and processing errors.")
+            raise SystemExit(export_failure(result.stdout))
         print("Xcode reported upload success. Check TestFlight processing in App Store Connect.")
 
 

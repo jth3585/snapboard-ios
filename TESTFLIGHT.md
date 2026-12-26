@@ -44,4 +44,13 @@
 
 일반 푸시와 PR은 Apple 업로드를 시작하지 않습니다. 공개 저장소의 표준 macOS 실행기를 사용합니다. 빌드 결과나 서명 로그를 공개 아티팩트로 올리지 않습니다. 내부 업로드와 설치 가능 여부는 서로 다른 단계이며, Apple의 처리 완료 상태를 별도로 확인해야 합니다.
 
+### 서명 및 업로드가 실패할 때
+
+실패 메시지는 Xcode 출력에서 찾은 단서에 따라 미리 정한 문구만 표시합니다. 한 번에 여러 단서가 표시될 수 있습니다. 재시도하기 전에 App Store Connect의 TestFlight에서 해당 빌드가 처리 중인지 먼저 확인하세요.
+
+- `AGREEMENT`가 표시되면 계정 소유자가 Apple Developer 계정의 미동의 약관을 확인합니다.
+- `AUTHENTICATION` 또는 `TEAM`이 표시되면 팀, 발급자, 키 ID와 비공개 키의 조합을 확인합니다.
+- `CLOUD_SIGNING_ACCESS`는 Xcode가 클라우드 서명 접근 문제를 명시한 경우입니다. `CERTIFICATE`와 `PROFILE`은 배포 인증서나 프로비저닝 프로파일을 함께 점검할 단서입니다.
+- `ACCESS_DENIED` 또는 `UNCLASSIFIED`만으로 필요한 Apple 역할을 판단할 수 없습니다. 팀 전체에 적용되는 키의 권한을 높이기 전에 계정 및 앱 설정을 확인하세요.
+
 [Apple의 팀 키 관리 방법](https://developer.apple.com/help/app-store-connect/get-started/app-store-connect-api/) · [클라우드 관리 인증서](https://developer.apple.com/help/account/certificates/cloud-managed-certificates/) · [내부 테스터 안내](https://developer.apple.com/help/app-store-connect/test-a-beta-version/add-internal-testers/)
