@@ -48,6 +48,7 @@ class Tests(unittest.TestCase):
 
     def test_preflight_never_uploads(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(release, "ARCHIVE", Path(tmp)), \
+                patch.object(release, "verify_signing_settings") as settings, \
                 patch.object(release, "verify_xcode"), patch.object(release, "signing_inputs") as sign, \
                 patch.dict(os.environ, {"IOS_BUILD_NUMBER": build, "IOS_BUNDLE_ID": bundle,
                                         "IOS_VERSION": version}, clear=True), \
@@ -55,6 +56,7 @@ class Tests(unittest.TestCase):
             (Path(tmp) / "Info.plist").write_bytes(plistlib.dumps({"ApplicationProperties": target}))
             release.main()
             sign.assert_not_called()
+            settings.assert_called_once_with(build, bundle)
 
     def test_app_must_match(self):
         release.validate_target(target, bundle, version, build)
@@ -142,27 +144,96 @@ class Tests(unittest.TestCase):
             (logs / "IDEDistribution.standard.log").symlink_to(ignored)
             (logs / "other.log").write_text("error: ITMS-88888")
             return subprocess.CompletedProcess(command, 1, "error: exportArchive /private/account")
-        with patch.object(release.subprocess, "run", side_effect=xcode), \
+        with patch.object(release.subprocess, "run", side_effect=xcode), redirect_stdout(io.StringIO()) as out, \
                 self.assertRaises(SystemExit) as failed:
             release.run_distribution(["xcodebuild", "private-key-id"], "XCODE_DELIVERY")
         self.assertEqual(str(failed.exception), "[XCODE_DELIVERY] Apple export failed. "
                          "[SDK] Check the SDK and Xcode versions required for submission. ITMS-90725")
         self.assertFalse(folders[0].exists())
+        self.assertIn("Xcode exit 1", out.getvalue())
+        self.assertNotIn("private", out.getvalue())
+
+    def test_unknown_error_yields_only_reviewed_words(self):
+        text = ('error: exportArchive App "Owner Name" was not signed with a compatible profile '
+                '/private/key.p8 account@example.invalid XZ61422ABC ::warning::untrusted')
+        self.assertEqual(release.diagnostic_terms(text),
+                         "exportarchive app was not signed with a compatible profile")
+
+    def test_manual_settings_are_resolved_before_approval(self):
+        with patch.object(release.subprocess, "run") as run, redirect_stdout(io.StringIO()):
+            run.return_value.returncode = 0
+            run.return_value.stdout = (
+                " PROVISIONING_PROFILE_SPECIFIER = 11111111-1111-4111-A111-111111111111\n"
+                " DEVELOPMENT_TEAM = AAAAAAAAAA\n CODE_SIGN_IDENTITY = Apple Distribution\n"
+                " CODE_SIGN_STYLE = Manual\n CODE_SIGNING_ALLOWED = YES\n"
+                f" PRODUCT_BUNDLE_IDENTIFIER = {bundle}\n CURRENT_PROJECT_VERSION = {build}\n")
+            release.verify_signing_settings(build, bundle)
+            args = run.call_args.args[0]
+            self.assertIn("-showBuildSettings", args)
+            self.assertNotIn("archive", args)
+            self.assertNotIn("-allowProvisioningUpdates", args)
+            self.assertFalse(any(a.startswith("PROVISIONING_PROFILE_SPECIFIER=") for a in args))
+            run.return_value.stdout = run.return_value.stdout.replace("Manual", "Automatic")
+            with self.assertRaisesRegex(SystemExit, "CODE_SIGN_STYLE"):
+                release.verify_signing_settings(build, bundle)
+
+    def test_signed_archive_validates_product_before_export(self):
+        for case in ("profile", "version", "signature", "OK"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(release.subprocess, "run") as verify, redirect_stdout(io.StringIO()):
+                root = Path(tmp)
+                path = root / "Signed.xcarchive"
+                settings = release.export_options("A" * 10, bundle, "fingerprint", "test-profile")
+                (root / "app.mobileprovision").write_bytes(b"fixture")
+                def archive_run(command, stage):
+                    self.assertEqual(stage, "SIGN_ARCHIVE")
+                    self.assertEqual(command[-3:], ["-archivePath", str(path), "archive"])
+                    self.assertIn("SNAPBOARD_PROFILE_UUID=test-profile", command)
+                    self.assertIn("CODE_SIGN_STYLE=Manual", command)
+                    self.assertIn("CODE_SIGN_IDENTITY=Apple Distribution", command)
+                    self.assertNotIn("-allowProvisioningUpdates", command)
+                    self.assertNotIn("-authenticationKeyPath", command)
+                    self.assertIn("-disableAutomaticPackageResolution", command)
+                    app = path / "Products/Applications/App.app"
+                    app.mkdir(parents=True)
+                    props = dict(target, CFBundleVersion="0") if case == "version" else target
+                    (path / "Info.plist").write_bytes(plistlib.dumps({"ApplicationProperties": props}))
+                    (app / "embedded.mobileprovision").write_bytes(b"other" if case == "profile" else b"fixture")
+                verify.return_value.returncode = 1 if case == "signature" else 0
+                with patch.object(release, "run_distribution", side_effect=archive_run):
+                    if case == "OK":
+                        release.signed_archive(path, settings, target)
+                        self.assertIn("--verify", verify.call_args.args[0])
+                    else:
+                        with self.assertRaises(SystemExit):
+                            release.signed_archive(path, settings, target)
 
     def test_export_and_verify_before_exactly_one_internal_delivery(self):
-        for case in ("export failed", "missing IPA", "signature failed", "OK"):
+        for case in ("archive failed", "export failed", "missing IPA", "signature failed", "upload failed", "OK"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 final = root / "Upload.plist"
                 settings = release.export_options("A" * 10, bundle, "fingerprint", "uuid")
                 final.write_bytes(plistlib.dumps(settings))
-                cmd = ["xcodebuild", "-archivePath", "test", "-exportOptionsPlist", str(final),
-                       "-authenticationKeyPath", "mock.p8"]
+                key = root / "mock.p8"
+                signed = root / "Signed.xcarchive"
+                cmd = ["xcodebuild", "-archivePath", str(signed), "-exportOptionsPlist", str(final),
+                       "-authenticationKeyPath", str(key)]
                 events = []
+                def sign(archive_path, options, metadata):
+                    self.assertEqual(archive_path, signed)
+                    self.assertEqual(options, settings)
+                    self.assertEqual(metadata, target)
+                    self.assertFalse(key.exists())
+                    events.append("SIGN_ARCHIVE")
+                    if case == "archive failed":
+                        raise SystemExit("bad archive")
                 def simulate(args, stage):
                     events.append(stage)
+                    self.assertEqual(args[args.index("-archivePath") + 1], str(signed))
                     opts = plistlib.loads(Path(args[args.index("-exportOptionsPlist") + 1]).read_bytes())
                     if stage == "LOCAL_EXPORT":
+                        self.assertFalse(key.exists())
                         self.assertNotIn("-authenticationKeyPath", args)
                         self.assertEqual(opts, dict(settings, destination="export"))
                         if case == "export failed":
@@ -174,21 +245,26 @@ class Tests(unittest.TestCase):
                     else:
                         self.assertEqual(opts, settings)
                         self.assertEqual(args, cmd)
+                        self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+                        self.assertEqual(key.read_bytes(), b"mock")
+                        if case == "upload failed":
+                            raise SystemExit("error")
                 def verify(ipa, metadata, staging):
                     self.assertTrue(ipa.exists())
                     self.assertEqual(metadata, target)
                     events.append("VERIFY")
                     if case == "signature failed":
                         raise SystemExit("bad signature")
-                with patch.object(release, "run_distribution", side_effect=simulate), \
+                with patch.object(release, "signed_archive", side_effect=sign), \
+                        patch.object(release, "run_distribution", side_effect=simulate), \
                         patch.object(release, "check_signed_app", side_effect=verify), redirect_stdout(io.StringIO()):
                     if case == "OK":
-                        release.distribute(cmd, target)
-                        self.assertEqual(events, ["LOCAL_EXPORT", "VERIFY", "XCODE_DELIVERY"])
+                        release.distribute(cmd, target, "mock")
+                        self.assertEqual(events, ["SIGN_ARCHIVE", "LOCAL_EXPORT", "VERIFY", "XCODE_DELIVERY"])
                     else:
                         with self.assertRaises(SystemExit):
-                            release.distribute(cmd, target)
-                        self.assertNotIn("XCODE_DELIVERY", events)
+                            release.distribute(cmd, target, "mock")
+                        self.assertEqual(events.count("XCODE_DELIVERY"), int(case == "upload failed"))
                 self.assertEqual(list(root.iterdir()), [final])
 
     def test_signed_product_requires_profile_expected_build_and_valid_codesign(self):
@@ -246,6 +322,7 @@ class Tests(unittest.TestCase):
         env.update(IOS_BUILD_NUMBER=build, IOS_BUNDLE_ID=bundle, IOS_VERSION=version)
         with tempfile.TemporaryDirectory() as tmp, patch.object(release, "ARCHIVE", Path(tmp)), \
                 patch.object(release, "verify_xcode", side_effect=check_env) as verify, \
+                patch.object(release, "verify_signing_settings"), \
                 patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", ["testflight.py"]), \
                 redirect_stdout(io.StringIO()):
             (Path(tmp) / "Info.plist").write_bytes(plistlib.dumps({"ApplicationProperties": target}))
@@ -313,7 +390,8 @@ class Tests(unittest.TestCase):
                     with release.signing_inputs(tmp, fixture, (b"example", "password", b"raw-profile"), bundle) as cmd:
                         self.assertEqual(case, "failure during export")
                         key = Path(cmd[cmd.index("-authenticationKeyPath") + 1])
-                        self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+                        self.assertFalse(key.exists())
+                        self.assertEqual(Path(cmd[cmd.index("-archivePath") + 1]).name, "Signed.xcarchive")
                         self.assertNotIn(fixture[-1], cmd)
                         self.assertNotIn("-allowProvisioningUpdates", cmd)
                         self.assertEqual(installed.read_bytes(), b"raw-profile")

@@ -1,4 +1,4 @@
-"""Internal TestFlight only. No credentials are used for archive or preflight."""
+"""Internal TestFlight only. No credentials are used for the unsigned preflight."""
 from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
@@ -197,7 +197,7 @@ def distribution_keychain(root, p12, password):
 
 @contextmanager
 def signing_inputs(temp, credentials, assets, bundle):
-    team, key_id, issuer, pem = credentials
+    team, key_id, issuer, _ = credentials
     p12, password, provision = assets
     with tempfile.TemporaryDirectory(prefix="ios-export-", dir=temp) as folder, ExitStack() as cleanup:
         root = Path(folder)
@@ -221,18 +221,68 @@ def signing_inputs(temp, credentials, assets, bundle):
         cleanup.callback(installed.unlink, missing_ok=True)
         installed.write_bytes(provision)
         key = root / ("AuthKey_" + key_id + ".p8")
-        private_file(key, pem.encode())
         plist = root / "ExportOptions.plist"
         private_file(plist, plistlib.dumps(export_options(team, bundle, identity, profile_id)))
         yield [
             "/usr/bin/xcodebuild", "-exportArchive",
-            "-archivePath", str(ARCHIVE.resolve()),
+            "-archivePath", str(root / "Signed.xcarchive"),
             "-exportPath", str(root / "export"),
             "-exportOptionsPlist", str(plist),
             "-authenticationKeyPath", str(key),
             "-authenticationKeyID", key_id,
             "-authenticationKeyIssuerID", issuer,
         ]
+
+
+def archive_args(team, profile, build):
+    # Only the Release app target consumes SNAPBOARD_PROFILE_UUID. A global
+    # PROVISIONING_PROFILE_SPECIFIER would also force profiles onto Swift packages.
+    return ["/usr/bin/xcodebuild", "-project", "ios/App/App.xcodeproj", "-scheme", "App",
+            "-configuration", "Release", "-sdk", "iphoneos", "-destination", "generic/platform=iOS",
+            "-derivedDataPath", str(Path("DerivedData/device").resolve()),
+            "-disableAutomaticPackageResolution", "-skipPackageUpdates",
+            "CODE_SIGN_STYLE=Manual", "CODE_SIGN_IDENTITY=Apple Distribution",
+            "CODE_SIGNING_ALLOWED=YES", "CODE_SIGNING_REQUIRED=YES",
+            "DEVELOPMENT_TEAM=" + team, "SNAPBOARD_PROFILE_UUID=" + profile,
+            "CURRENT_PROJECT_VERSION=" + build, "COMPILER_INDEX_STORE_ENABLE=NO"]
+
+
+def verify_signing_settings(build, bundle):
+    # Ask Xcode itself to resolve the Release configuration without building,
+    # installing a profile, contacting the developer portal or using a real team.
+    team, profile = "A" * 10, "11111111-1111-4111-A111-111111111111"
+    result = subprocess.run(archive_args(team, profile, build) + ["-showBuildSettings"],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    check(result.returncode == 0, "[SETTINGS] Cannot resolve Release build settings.")
+    expected = {"PROVISIONING_PROFILE_SPECIFIER": profile, "CODE_SIGN_STYLE": "Manual",
+                "DEVELOPMENT_TEAM": team, "CODE_SIGN_IDENTITY": "Apple Distribution",
+                "PRODUCT_BUNDLE_IDENTIFIER": bundle, "CURRENT_PROJECT_VERSION": build,
+                "CODE_SIGNING_ALLOWED": "YES"}
+    for key, value in expected.items():
+        check(re.search(r"^\s*" + key + " = " + re.escape(value) + r"\s*$", result.stdout, re.M),
+              "[SETTINGS] Xcode did not resolve " + key + " for Release.")
+    print("Manual Release settings verified with placeholder team and profile.")
+
+
+def signed_archive(path, options, target):
+    check(path.name == "Signed.xcarchive" and not path.exists(), "[ARCHIVE] Expected a fresh signed archive.")
+    profile = options["provisioningProfiles"][target["CFBundleIdentifier"]]
+    command = archive_args(options["teamID"], profile, target["CFBundleVersion"])
+    run_distribution(command + ["-archivePath", str(path), "archive"], "SIGN_ARCHIVE")
+    app = path / "Products/Applications/App.app"
+    try:
+        info = plistlib.loads((path / "Info.plist").read_bytes())["ApplicationProperties"]
+        validate_target(info, target["CFBundleIdentifier"], target["CFBundleShortVersionString"],
+                        target["CFBundleVersion"])
+        check((app / "embedded.mobileprovision").read_bytes() ==
+              (path.parent / "app.mobileprovision").read_bytes(),
+              "[ARCHIVE_PROFILE] Signed app contains a different profile.")
+    except Exception:
+        raise SystemExit("[ARCHIVE_PROFILE] Cannot read the signed product or its profile.") from None
+    verified = subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "--deep", str(app)],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    check(verified.returncode == 0, "[ARCHIVE_SIGNATURE] Signed archive did not pass codesign verification.")
+    print("Distribution archive verified with matching profile and valid signatures.", flush=True)
 
 
 def verify_xcode():
@@ -353,6 +403,61 @@ def export_failure(output):
     return "Apple export failed. " + " ".join(messages)
 
 
+# Public diagnostics must be made exclusively of public vocabulary. Retain word
+# order, including negations, when an Xcode message has no known error category.
+DIAGNOSTIC_TERMS = frozenset("""
+    a an the this to before after for in into from as by with using or and on have are is be
+    been has was were would should cannot could not unable failed failure failing missing
+    unexpected unknown invalid incorrect error encountered multiple conflicts conflicting
+    requires required require does support supported supports unsupported valid found find
+    matching matches match selected select automatic automatically manually manual enabled
+    disabled available unavailable no only must needs specify provided instead set settings
+    setting configure configured due contains contain include includes different compatible
+    incompatible provisioning provisioningprofiles profile profiles expired team identifier
+    development developer identity identities certificate certificates signing sign signed
+    unsigned re-sign codesign codesigning signature access denied permissions keychain key
+    locked interaction allowed trust trusted chain root revoked distribution managed cloud
+    local authentication account accounts session login credentials services app store apple
+    connect testflight internal testing exportarchive export archive archived package packages
+    resolve resolved version dependency dependencies package.resolved swift swiftpm scheme
+    target project build options option method destination upload delivery validation operation
+    completed complete domain description command exited exit status nonzero file files path
+    directory folder copy read write open create remove load exists already space disk execute
+    executable bundle bundles binary application resource resources format recognized product
+    platform ios iphoneos simulator device devices sdk xcode extension embedded entitlements
+    entitlement capabilities capability application-identifier info.plist main icon assets
+    metadata processing process strip bitcode symbols thinning swift-support framework
+    frameworks dylib library libraries permission administrator role service network connection
+    timeout server exportoptionsplist allowprovisioningupdates app-store-connect app-store
+    testflightinternaltestingonly development_team code_sign_identity code_sign_style
+    provisioning_profile_specifier embed packagesignature provisioning_profile
+    manageappversionandbuildnumber uploadsymbols signingcertificate signingstyle exportoptions
+    exportoptions.plist idedistribution expected one of but value appropriate registered beta
+    reports active authenticationkeyissuerid authenticationkeyid authenticationkeypath
+    assistant debug release cancelled interrupted terminated tool portal communication request
+    response plist compliance malformed rejected
+""".split())
+
+
+def diagnostic_terms(output):
+    summaries = []
+    for line in output.splitlines():
+        reason = re.search(r"(?:\berror:|NSLocalizedDescription=|NSLocalizedFailureReason=|"
+                           r"Failure Reason:|^Command |^xcodebuild:|^Error Domain=)(.+)", line, re.I)
+        if not reason:
+            continue
+        # Drop paths, email, quoted names, opaque IDs and arbitrary GitHub log directives.
+        message = re.sub(r'''"[^"]*"|'[^']*'|\S*[/@\\]\S*''', " ", reason[1][:1600])
+        public = [word for word in re.findall(r"[a-z0-9_]+(?:[.-][a-z0-9_]+)*", message.lower())
+                  if word in DIAGNOSTIC_TERMS]
+        clue = " ".join(public[:38])
+        if clue and clue not in summaries:
+            summaries.append(clue)
+        if len(summaries) >= 4:
+            break
+    return " | ".join(summaries)
+
+
 def distribution_errors(temp):
     """Consider only limited diagnostic lines in this invocation's own Xcode log bundle."""
     lines = []
@@ -382,7 +487,16 @@ def run_distribution(command, stage):
         result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 env=dict(os.environ, TMPDIR=temp + os.sep), text=True, errors="replace")
         if result.returncode:
-            summary = export_failure(result.stdout + "\n" + distribution_errors(Path(temp)))
+            report = distribution_errors(Path(temp))
+            summary = export_failure(result.stdout + "\n" + report)
+            terms = diagnostic_terms(result.stdout)
+            extra = diagnostic_terms(report)
+            print(f"[{stage}] Xcode exit {result.returncode}, distribution diagnostics: "
+                  + ("present" if report else "absent"), flush=True)
+            if terms:
+                print("Filtered Xcode terms: " + terms, flush=True)
+            if extra and extra != terms:
+                print("Filtered distribution terms: " + extra, flush=True)
             raise SystemExit(f"[{stage}] {summary}")
 
 
@@ -406,7 +520,7 @@ def check_signed_app(ipa, target, staging):
     check(verified.returncode == 0, "[IPA_SIGNATURE] Local signature verification failed.")
 
 
-def distribute(command, target):
+def distribute(command, target, pem):
     # Rehearse the same distribution locally, without uploader credentials. Xcode's
     # internal-only upload remains the sole operation that can send a build.
     options_path = Path(command[command.index("-exportOptionsPlist") + 1])
@@ -414,19 +528,28 @@ def distribute(command, target):
     check(options.get("testFlightInternalTestingOnly") is True and options.get("destination") == "upload"
           and options.get("method") == "app-store-connect" and options.get("signingStyle") == "manual",
           "Expected manual internal TestFlight settings.")
+    archive = Path(command[command.index("-archivePath") + 1])
+    signed_archive(archive, options, target)
     with tempfile.TemporaryDirectory(dir=options_path.parent) as work:
         root = Path(work)
         local_plist = root / "Local.plist"
         private_file(local_plist, plistlib.dumps(dict(options, destination="export")))
         export = root / "package"
         run_distribution(["/usr/bin/xcodebuild", "-exportArchive",
-                          "-archivePath", command[command.index("-archivePath") + 1],
+                          "-archivePath", str(archive),
                           "-exportPath", str(export), "-exportOptionsPlist", str(local_plist)], "LOCAL_EXPORT")
         ipas = list(export.glob("*.ipa"))
         check(len(ipas) == 1, "[IPA_CONTENTS] Expected one exported IPA.")
         check_signed_app(ipas[0], target, root / "contents")
     print("Local signed IPA verified. Starting internal TestFlight delivery.", flush=True)
-    run_distribution(command, "XCODE_DELIVERY")
+    # Never put the API private key on disk while building the project.
+    key = Path(command[command.index("-authenticationKeyPath") + 1])
+    check(key.parent == options_path.parent, "Unexpected API key directory.")
+    private_file(key, pem.encode())
+    try:
+        run_distribution(command, "XCODE_DELIVERY")
+    finally:
+        key.unlink(missing_ok=True)
 
 
 def main():
@@ -440,14 +563,16 @@ def main():
     properties = plistlib.loads((ARCHIVE / "Info.plist").read_bytes())["ApplicationProperties"]
     validate_target(properties, env["IOS_BUNDLE_ID"], env["IOS_VERSION"], env["IOS_BUILD_NUMBER"])
     if not args.upload:
+        verify_signing_settings(env["IOS_BUILD_NUMBER"], env["IOS_BUNDLE_ID"])
         print("Archive and Xcode preflight passed. No signing or upload attempted.")
         return
     release_guard(env)
     check(env.get("RUNNER_ENVIRONMENT") == "github-hosted", "Use the hosted macOS runner.")
-    with signing_inputs(env["RUNNER_TEMP"], parse_credentials(env), parse_assets(env),
+    credentials = parse_credentials(env)
+    with signing_inputs(env["RUNNER_TEMP"], credentials, parse_assets(env),
                         env["IOS_BUNDLE_ID"]) as command:
         print("Manual distribution identity and App Store profile matched.", flush=True)
-        distribute(command, properties)
+        distribute(command, properties, credentials[-1])
         print("Xcode reported upload success. Check TestFlight processing in App Store Connect.")
 
 
