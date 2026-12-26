@@ -163,7 +163,7 @@ class Tests(unittest.TestCase):
         with patch.object(release.subprocess, "run") as run, redirect_stdout(io.StringIO()):
             run.return_value.returncode = 0
             run.return_value.stdout = (
-                " PROVISIONING_PROFILE_SPECIFIER = 11111111-1111-4111-A111-111111111111\n"
+                " PROVISIONING_PROFILE_SPECIFIER = Example App Store\n"
                 " DEVELOPMENT_TEAM = AAAAAAAAAA\n CODE_SIGN_IDENTITY = Apple Distribution\n"
                 " CODE_SIGN_STYLE = Manual\n CODE_SIGNING_ALLOWED = YES\n"
                 f" PRODUCT_BUNDLE_IDENTIFIER = {bundle}\n CURRENT_PROJECT_VERSION = {build}\n")
@@ -172,6 +172,7 @@ class Tests(unittest.TestCase):
             self.assertIn("-showBuildSettings", args)
             self.assertNotIn("archive", args)
             self.assertNotIn("-allowProvisioningUpdates", args)
+            self.assertIn("SNAPBOARD_PROFILE_NAME=Example App Store", args)
             self.assertFalse(any(a.startswith("PROVISIONING_PROFILE_SPECIFIER=") for a in args))
             run.return_value.stdout = run.return_value.stdout.replace("Manual", "Automatic")
             with self.assertRaisesRegex(SystemExit, "CODE_SIGN_STYLE"):
@@ -180,6 +181,7 @@ class Tests(unittest.TestCase):
     def test_signed_archive_validates_product_before_export(self):
         for case in ("profile", "version", "signature", "OK"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(release, "verify_signing_settings") as resolved, \
                     patch.object(release.subprocess, "run") as verify, redirect_stdout(io.StringIO()):
                 root = Path(tmp)
                 path = root / "Signed.xcarchive"
@@ -188,7 +190,8 @@ class Tests(unittest.TestCase):
                 def archive_run(command, stage):
                     self.assertEqual(stage, "SIGN_ARCHIVE")
                     self.assertEqual(command[-3:], ["-archivePath", str(path), "archive"])
-                    self.assertIn("SNAPBOARD_PROFILE_UUID=test-profile", command)
+                    resolved.assert_called_once_with(build, bundle, team="A" * 10, profile="test-profile")
+                    self.assertIn("SNAPBOARD_PROFILE_NAME=test-profile", command)
                     self.assertIn("CODE_SIGN_STYLE=Manual", command)
                     self.assertIn("CODE_SIGN_IDENTITY=Apple Distribution", command)
                     self.assertNotIn("-allowProvisioningUpdates", command)
@@ -331,7 +334,8 @@ class Tests(unittest.TestCase):
 
     def profile(self):
         return {
-            "UUID": str(uuid.uuid4()).upper(),
+            "UUID": str(uuid.uuid4()),
+            "Name": "Example App Store",
             "ApplicationIdentifierPrefix": ["P" * 10],
             "Entitlements": {"application-identifier": "P" * 10 + "." + bundle,
                              "get-task-allow": False, "beta-reports-active": True},
@@ -341,11 +345,35 @@ class Tests(unittest.TestCase):
             "DeveloperCertificates": [b"mock-leaf"],
         }
 
+    def test_profile_preserves_apple_uuid_and_name(self):
+        for identifier in ("abcde123-1234-4234-9123-abcdef012345", "ABCDEF12-1234-4567-ABCD-123456ABCDEF"):
+            sample = dict(self.profile(), UUID=identifier, Name="Example App Store")
+            original, name, identity = release.profile_info(plistlib.dumps(sample), "A" * 10, bundle)
+            self.assertEqual(original, identifier)
+            self.assertEqual(name, sample["Name"])
+            opts = release.export_options("A" * 10, bundle, identity, name)
+            self.assertEqual(opts["provisioningProfiles"][bundle], sample["Name"])
+            args = release.archive_args("A" * 10, name, build)
+            self.assertIn("SNAPBOARD_PROFILE_NAME=Example App Store", args)
+            self.assertNotIn(identifier, str(args))
+            self.assertNotIn(identifier, str(opts))
+
+    def test_misresolved_profile_prevents_signing(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(release, "run_distribution") as sign, \
+                patch.object(release.subprocess, "run") as settings:
+            settings.return_value.returncode = 0
+            settings.return_value.stdout = " PROVISIONING_PROFILE_SPECIFIER = Other\n"
+            options = release.export_options("A" * 10, bundle, "fingerprint", "Example App Store")
+            with self.assertRaisesRegex(SystemExit, "SETTINGS"):
+                release.signed_archive(Path(tmp) / "Signed.xcarchive", options, target)
+            sign.assert_not_called()
+
     def test_profile_must_be_for_this_team_app_and_distribution_type(self):
         good = self.profile()
         for key, value in [
             ("TeamIdentifier", ["Z" * 10]), ("ApplicationIdentifierPrefix", ["X" * 10]),
-            ("UUID", "../../bad"), ("ExpirationDate", datetime(2001, 1, 1)), ("Platform", ["OSX"]),
+            ("UUID", "../../bad"), ("UUID", "0" * 32), ("Name", "  "), ("Name", "$(OTHER)"),
+            ("Name", "one\ntwo"), ("ExpirationDate", datetime(2001, 1, 1)), ("Platform", ["OSX"]),
             ("DeveloperCertificates", [b"x", b"y"]), ("ProvisionsAllDevices", True),
             ("ProvisionedDevices", ["test"]), ("Entitlements", {}),
         ]:
@@ -402,7 +430,7 @@ class Tests(unittest.TestCase):
                         self.assertEqual(config["destination"], "upload")
                         self.assertEqual(config["signingStyle"], "manual")
                         self.assertEqual(config["signingCertificate"], finger)
-                        self.assertEqual(config["provisioningProfiles"], {bundle: profile["UUID"]})
+                        self.assertEqual(config["provisioningProfiles"], {bundle: profile["Name"]})
                         raise RuntimeError("simulated export failure")
                 if case == "existing profile":
                     self.assertEqual(installed.read_bytes(), b"original")

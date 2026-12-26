@@ -27,14 +27,14 @@ def check(condition, reason):
         raise SystemExit(reason)
 
 
-def export_options(team, bundle, identity, profile_id):
+def export_options(team, bundle, identity, profile_name):
     return {
         "teamID": team,
         "method": "app-store-connect",
         "destination": "upload",
         "signingStyle": "manual",
         "signingCertificate": identity,
-        "provisioningProfiles": {bundle: profile_id},
+        "provisioningProfiles": {bundle: profile_name},
         "testFlightInternalTestingOnly": True,
         "manageAppVersionAndBuildNumber": False,
         "uploadSymbols": True,
@@ -97,7 +97,14 @@ def profile_info(raw, team, bundle):
     try:
         profile = plistlib.loads(raw)
         entitlements = profile["Entitlements"]
-        identifier = str(uuid.UUID(profile["UUID"])).upper()
+        # The installed filename must use the exact identifier supplied by Apple.
+        identifier = profile["UUID"]
+        check(isinstance(identifier, str) and str(uuid.UUID(identifier)) == identifier.lower(),
+              "Invalid provisioning profile UUID.")
+        name = profile["Name"]
+        check(isinstance(name, str) and bool(name.strip()) and name.isprintable()
+              and not any(c in name for c in "$\x60\\\""),
+              "Invalid provisioning profile name.")
         expires = profile["ExpirationDate"]
         certs = profile["DeveloperCertificates"]
         prefixes = profile["ApplicationIdentifierPrefix"]
@@ -121,7 +128,7 @@ def profile_info(raw, team, bundle):
           "Expected one distribution certificate in the profile.")
     # This is the identity selector used by security find-identity and Xcode.
     fingerprint = hashlib.sha1(certs[0], usedforsecurity=False).hexdigest().upper()
-    return identifier, fingerprint
+    return identifier, name, fingerprint
 
 
 def security(reason, *args):
@@ -204,7 +211,7 @@ def signing_inputs(temp, credentials, assets, bundle):
         source = root / "app.mobileprovision"
         private_file(source, provision)
         decoded = security("Cannot decode the Apple profile.", "cms", "-D", "-i", str(source))
-        profile_id, identity = profile_info(decoded, team, bundle)
+        profile_id, profile_name, identity = profile_info(decoded, team, bundle)
         keychain = cleanup.enter_context(distribution_keychain(root, p12, password))
         identities = security("Cannot check signing identities.", "find-identity", "-v", "-p",
                               "codesigning", keychain).decode(errors="replace")
@@ -220,9 +227,10 @@ def signing_inputs(temp, credentials, assets, bundle):
             raise SystemExit("A profile with that UUID already exists on the runner.") from None
         cleanup.callback(installed.unlink, missing_ok=True)
         installed.write_bytes(provision)
+        check(installed.read_bytes() == provision, "[PROFILE_INSTALL] Profile copy mismatch.")
         key = root / ("AuthKey_" + key_id + ".p8")
         plist = root / "ExportOptions.plist"
-        private_file(plist, plistlib.dumps(export_options(team, bundle, identity, profile_id)))
+        private_file(plist, plistlib.dumps(export_options(team, bundle, identity, profile_name)))
         yield [
             "/usr/bin/xcodebuild", "-exportArchive",
             "-archivePath", str(root / "Signed.xcarchive"),
@@ -235,7 +243,7 @@ def signing_inputs(temp, credentials, assets, bundle):
 
 
 def archive_args(team, profile, build):
-    # Only the Release app target consumes SNAPBOARD_PROFILE_UUID. A global
+    # Only the Release app target consumes SNAPBOARD_PROFILE_NAME. A global
     # PROVISIONING_PROFILE_SPECIFIER would also force profiles onto Swift packages.
     return ["/usr/bin/xcodebuild", "-project", "ios/App/App.xcodeproj", "-scheme", "App",
             "-configuration", "Release", "-sdk", "iphoneos", "-destination", "generic/platform=iOS",
@@ -243,14 +251,13 @@ def archive_args(team, profile, build):
             "-disableAutomaticPackageResolution", "-skipPackageUpdates",
             "CODE_SIGN_STYLE=Manual", "CODE_SIGN_IDENTITY=Apple Distribution",
             "CODE_SIGNING_ALLOWED=YES", "CODE_SIGNING_REQUIRED=YES",
-            "DEVELOPMENT_TEAM=" + team, "SNAPBOARD_PROFILE_UUID=" + profile,
+            "DEVELOPMENT_TEAM=" + team, "SNAPBOARD_PROFILE_NAME=" + profile,
             "CURRENT_PROJECT_VERSION=" + build, "COMPILER_INDEX_STORE_ENABLE=NO"]
 
 
-def verify_signing_settings(build, bundle):
-    # Ask Xcode itself to resolve the Release configuration without building,
-    # installing a profile, contacting the developer portal or using a real team.
-    team, profile = "A" * 10, "11111111-1111-4111-A111-111111111111"
+def verify_signing_settings(build, bundle, *, team="A" * 10, profile="Example App Store"):
+    # Inspect the exact resolved values without exposing them. This confirms
+    # expansion only. Xcode must still match the installed profile at signing.
     result = subprocess.run(archive_args(team, profile, build) + ["-showBuildSettings"],
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     check(result.returncode == 0, "[SETTINGS] Cannot resolve Release build settings.")
@@ -261,12 +268,14 @@ def verify_signing_settings(build, bundle):
     for key, value in expected.items():
         check(re.search(r"^\s*" + key + " = " + re.escape(value) + r"\s*$", result.stdout, re.M),
               "[SETTINGS] Xcode did not resolve " + key + " for Release.")
-    print("Manual Release settings verified with placeholder team and profile.")
 
 
 def signed_archive(path, options, target):
     check(path.name == "Signed.xcarchive" and not path.exists(), "[ARCHIVE] Expected a fresh signed archive.")
     profile = options["provisioningProfiles"][target["CFBundleIdentifier"]]
+    verify_signing_settings(target["CFBundleVersion"], target["CFBundleIdentifier"],
+                            team=options["teamID"], profile=profile)
+    print("Installed profile copied and Release settings match its original name.", flush=True)
     command = archive_args(options["teamID"], profile, target["CFBundleVersion"])
     run_distribution(command + ["-archivePath", str(path), "archive"], "SIGN_ARCHIVE")
     app = path / "Products/Applications/App.app"
@@ -564,6 +573,7 @@ def main():
     validate_target(properties, env["IOS_BUNDLE_ID"], env["IOS_VERSION"], env["IOS_BUILD_NUMBER"])
     if not args.upload:
         verify_signing_settings(env["IOS_BUILD_NUMBER"], env["IOS_BUNDLE_ID"])
+        print("Manual Release settings verified with a placeholder team and spaced profile name.")
         print("Archive and Xcode preflight passed. No signing or upload attempted.")
         return
     release_guard(env)
