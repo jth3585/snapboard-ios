@@ -1,0 +1,8 @@
+{
+  "appId": "app.snapboard.mobile",
+  "appName": "SnapBoard",
+  "webDir": "dist",
+  "backgroundColor": "#f7f8fe",
+  "android": { "adjustMarginsForEdgeToEdge": "auto" },
+  "ios": { "contentInset": "never" }
+}
