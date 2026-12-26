@@ -7,6 +7,8 @@ import io
 from pathlib import Path
 import os
 import sys
+import subprocess
+import secrets
 import tempfile
 import plistlib
 import unittest
@@ -187,8 +189,6 @@ class Tests(unittest.TestCase):
                         return plistlib.dumps(profile)
                     if action == "list-keychains" and "-s" not in args:
                         return b'"/original path/login.keychain-db"'
-                    if action == "import" and case == "password rejected":
-                        raise SystemExit(reason)
                     if action == "find-identity":
                         value = "0" * 40 if case == "wrong identity" else finger
                         return ('1) ' + value + ' "Apple Distribution: Fixture"').encode()
@@ -198,7 +198,9 @@ class Tests(unittest.TestCase):
                 if case == "existing profile":
                     installed.parent.mkdir(parents=True)
                     installed.write_bytes(b"original")
-                with patch.object(release, "security", side_effect=fake), patch.object(Path, "home", return_value=home), \
+                failure = SystemExit("P12 mismatch") if case == "password rejected" else None
+                with patch.object(release, "import_identity", side_effect=failure), \
+                        patch.object(release, "security", side_effect=fake), patch.object(Path, "home", return_value=home), \
                         self.assertRaises(RuntimeError if case == "failure during export" else SystemExit):
                     with release.signing_inputs(tmp, fixture, (b"example", "password", b"raw-profile"), bundle) as cmd:
                         self.assertEqual(case, "failure during export")
@@ -223,6 +225,50 @@ class Tests(unittest.TestCase):
                 self.assertEqual(list(Path(tmp).iterdir()), [home])
                 self.assertEqual(calls[-2][0], "delete-keychain")
                 self.assertEqual(calls[-1], ("list-keychains", ("-d", "user", "-s", "/original path/login.keychain-db")))
+
+    def test_import_uses_stdin_and_reports_fixed_errors(self):
+        for code, expected in [(10, "P12_FORMAT"), (11, "P12_INTEGRITY"), (12, "P12_DECODE"),
+                               (13, "P12_PAIR"), (22, "KEYCHAIN_KEY"), (23, "KEYCHAIN_CERT")]:
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(release, "openssl_root", return_value=Path(tmp)), \
+                    patch.object(release.subprocess, "run") as run:
+                run.return_value.returncode = code
+                with self.assertRaises(SystemExit) as failed:
+                    release.import_identity(Path(tmp), "keychain", b"p12-data", "fixture-password")
+                self.assertIn("[" + expected + "]", str(failed.exception))
+                self.assertNotIn("fixture-password", str(failed.exception))
+                self.assertNotIn("fixture-password", str(run.call_args.args))
+                self.assertEqual(run.call_args.kwargs["input"], b"fixture-password\0p12-data")
+                self.assertEqual(run.call_args.kwargs["stdout"], subprocess.DEVNULL)
+                self.assertEqual(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
+                self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    @unittest.skipUnless(sys.platform == "darwin" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
+                         "Needs a disposable GitHub-hosted Mac")
+    def test_macos_import_in_temporary_keychain(self):
+        # No Apple account, provisioning profile or distribution secret is involved.
+        # Create an untrusted, one-day local fixture with an AES-encrypted private key.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            openssl = str(release.openssl_root() / "bin/openssl")
+            password = secrets.token_hex(24)
+            line = (password + "\n").encode()
+            def run(*args, data=b""):
+                return subprocess.run([openssl, *args], cwd=root, input=data, check=True,
+                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30).stdout
+            run("req", "-newkey", "rsa:2048", "-x509", "-days", "1", "-subj", "/CN=CI Import Test",
+                "-keyout", "encrypted.pem", "-passout", "stdin", "-out", "test.crt", data=line)
+            der = run("x509", "-in", "test.crt", "-outform", "DER")
+            p12 = run("pkcs12", "-export", "-in", "test.crt", "-inkey", "encrypted.pem",
+                      "-passin", "stdin", "-passout", "stdin", "-keypbe", "AES-256-CBC", "-iter", "100000",
+                      data=line + line)
+            digest = hashlib.sha1(der, usedforsecurity=False).hexdigest().upper()
+            with release.distribution_keychain(root, p12, password) as keychain:
+                # Include untrusted identities for this fixture only. Production requires a trusted identity.
+                output = release.security("Unable to inspect temporary test identity.",
+                                          "find-identity", "-p", "basic", keychain)
+                self.assertIn(digest.encode(), output)
+            self.assertFalse(Path(keychain).exists())
 
     def test_security_failures_never_print_stderr_or_arguments(self):
         with patch.object(release.subprocess, "run") as call:

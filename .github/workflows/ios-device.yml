@@ -8,6 +8,7 @@ on:
       - 'ios/**'
       - 'scripts/archive-ios.sh'
       - 'scripts/testflight.py'
+      - 'scripts/import-p12.c'
       - 'tests/test_release.py'
       - 'scripts/verify-archive.py'
       - 'scripts/select-xcode.sh'

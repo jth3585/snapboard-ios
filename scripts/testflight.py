@@ -140,6 +140,61 @@ def private_file(path, data):
     path.write_bytes(data)
 
 
+def openssl_root():
+    for prefix in ("/usr/local/opt/openssl@3", "/opt/homebrew/opt/openssl@3"):
+        if (Path(prefix) / "include/openssl/pkcs12.h").is_file():
+            return Path(prefix)
+    raise SystemExit("OpenSSL 3 is unavailable on this runner.")
+
+
+def import_identity(root, keychain, p12, password):
+    """Parse the original authenticated container in memory, then use Security.framework."""
+    openssl = openssl_root()
+    helper = root / "import-p12"
+    source = Path(__file__).resolve().with_name("import-p12.c")
+    subprocess.run(["/usr/bin/xcrun", "clang", "-std=c11", "-Wno-deprecated-declarations",
+                    "-I", str(openssl / "include"), str(source), str(openssl / "lib/libcrypto.dylib"),
+                    "-framework", "Security", "-framework", "CoreFoundation", "-o", str(helper)],
+                   stdin=subprocess.DEVNULL, timeout=60, check=True)
+    try:
+        proc = subprocess.run([str(helper), keychain], input=password.encode() + b"\0" + p12,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45)
+    except (OSError, subprocess.TimeoutExpired):
+        raise SystemExit("[P12_IMPORT] Cannot run the local keychain importer.") from None
+    errors = {
+        10: "[P12_FORMAT] Use the complete Base64 of the password-protected .p12 file.",
+        11: "[P12_INTEGRITY] Verify that the P12 password and file match and the file is intact.",
+        12: "[P12_DECODE] Unable to decode the verified P12 contents.",
+        13: "[P12_PAIR] Expected a certificate with its matching private key.",
+        20: "[KEYCHAIN_OPEN] Cannot open the temporary keychain.",
+        21: "[KEYCHAIN_ACL] Cannot configure signing access.",
+        22: "[KEYCHAIN_KEY] Cannot install the signing key in the temporary keychain.",
+        23: "[KEYCHAIN_CERT] Cannot install the certificate in the temporary keychain.",
+    }
+    check(proc.returncode == 0, errors.get(proc.returncode, "[P12_IMPORT] Unexpected importer failure."))
+
+
+@contextmanager
+def distribution_keychain(root, p12, password):
+    keychain = str(root / "build.keychain-db")
+    unlock = secrets.token_hex(32)
+    with ExitStack() as cleanup:
+        previous = shlex.split(security("Cannot read the keychain search list.",
+                                        "list-keychains", "-d", "user").decode())
+        check(previous, "No user keychain search list.")
+        cleanup.callback(security, "Cannot restore the keychain search list.",
+                         "list-keychains", "-d", "user", "-s", *previous)
+        security("Cannot create temporary keychain.", "create-keychain", "-p", unlock, keychain)
+        cleanup.callback(security, "Cannot remove temporary keychain.", "delete-keychain", keychain)
+        security("Cannot unlock temporary keychain.", "unlock-keychain", "-p", unlock, keychain)
+        import_identity(root, keychain, p12, password)
+        security("Cannot enable codesign for the temporary keychain.", "set-key-partition-list",
+                 "-S", "apple-tool:,apple:,codesign:", "-s", "-k", unlock, keychain)
+        security("Cannot select temporary keychain.", "list-keychains", "-d", "user", "-s",
+                 keychain, *previous)
+        yield keychain
+
+
 @contextmanager
 def signing_inputs(temp, credentials, assets, bundle):
     team, key_id, issuer, pem = credentials
@@ -150,26 +205,7 @@ def signing_inputs(temp, credentials, assets, bundle):
         private_file(source, provision)
         decoded = security("Cannot decode the Apple profile.", "cms", "-D", "-i", str(source))
         profile_id, identity = profile_info(decoded, team, bundle)
-        cert = root / "identity.p12"
-        private_file(cert, p12)
-        keychain = str(root / "build.keychain-db")
-        unlock = secrets.token_hex(32)
-        previous = shlex.split(security("Cannot read the keychain search list.",
-                                        "list-keychains", "-d", "user").decode())
-        check(previous, "No user keychain search list.")
-        cleanup.callback(security, "Cannot restore the keychain search list.",
-                         "list-keychains", "-d", "user", "-s", *previous)
-        security("Cannot create temporary keychain.", "create-keychain", "-p", unlock, keychain)
-        cleanup.callback(security, "Cannot remove temporary keychain.", "delete-keychain", keychain)
-        security("Cannot unlock temporary keychain.", "unlock-keychain", "-p", unlock, keychain)
-        security("P12 import failed. Verify the certificate, private key, password and file format.",
-                 "import", str(cert), "-k", keychain, "-f", "pkcs12", "-P", password,
-                 "-T", "/usr/bin/codesign")
-        cert.unlink()
-        security("Cannot enable codesign for the temporary keychain.", "set-key-partition-list",
-                 "-S", "apple-tool:,apple:,codesign:", "-s", "-k", unlock, keychain)
-        security("Cannot select temporary keychain.", "list-keychains", "-d", "user", "-s",
-                 keychain, *previous)
+        keychain = cleanup.enter_context(distribution_keychain(root, p12, password))
         identities = security("Cannot check signing identities.", "find-identity", "-v", "-p",
                               "codesigning", keychain).decode(errors="replace")
         check(re.search(r'\b' + identity + r'\s+"(?:Apple|iPhone|iOS) Distribution:', identities),
