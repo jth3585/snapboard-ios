@@ -4,6 +4,7 @@ import base64
 from datetime import datetime, timedelta, timezone
 import hashlib
 import io
+import json
 from pathlib import Path
 import os
 import sys
@@ -101,6 +102,113 @@ class Tests(unittest.TestCase):
         self.assertEqual(release.export_failure(output),
                          "Apple export failed. [CLOUD_SIGNING_ACCESS] Xcode reports a cloud signing access error. "
                          "[PROFILE] Check the distribution profile for this bundle.")
+
+    def test_apple_diagnostics_never_echo_untrusted_text(self):
+        out = release.export_failure("asset validation failed. ITMS-90161 account@example.invalid\n"
+                                     "IDEDistributionErrorDomain Code=14 private text\n"
+                                     "ITMS-9123456789 /Users/owner/test.p8")
+        self.assertEqual(out, "Apple export failed. [BUNDLE_VALIDATION] Check the submitted app bundle "
+                         "and Apple validation results. ITMS-90161 [IDEDistributionErrorDomain 14]")
+        self.assertIn("[SIGNING_KEY]", release.export_failure("errSecInternalComponent"))
+        self.assertIn("[ACCOUNT]", release.export_failure("error: exportArchive No Accounts"))
+
+    def test_validation_hints_require_matching_text(self):
+        for phrase, label in [
+            ("Invalid App Store Icon", "ICON"), ("Missing required icon file", "ICON"),
+            ("Invalid Info.plist value", "INFO_PLIST"), ("SDK version issue", "SDK"),
+            ("Invalid Privacy Manifest", "PRIVACY"), ("Invalid Signature", "SIGNATURE"),
+            ("Invalid Code Signing Entitlements", "ENTITLEMENTS"),
+            ("The request timed out", "NETWORK"), ("Error uploading", "DELIVERY"),
+        ]:
+            with self.subTest(phrase=phrase):
+                result = release.export_failure("error: " + phrase + " /private/path")
+                self.assertIn("[" + label + "]", result)
+                self.assertNotIn("/private", result)
+        self.assertEqual(release.export_failure("ITMS-90713\nITMS-90713"), "Apple export failed. ITMS-90713")
+
+    def test_distribution_failure_uses_private_logs_and_removes_them(self):
+        folders = []
+        def xcode(command, **kwargs):
+            self.assertEqual(kwargs["stdout"], subprocess.PIPE)
+            self.assertEqual(kwargs["stderr"], subprocess.STDOUT)
+            folder = Path(kwargs["env"]["TMPDIR"])
+            folders.append(folder)
+            logs = folder / "App.xcdistributionlogs"
+            logs.mkdir()
+            (logs / "IDEDistribution.critical.log").write_text(
+                "error: SDK version issue ITMS-90725 owner@example.invalid\n::warning::private")
+            ignored = folder / "other.log"
+            ignored.write_text("error: ITMS-99999")
+            (logs / "IDEDistribution.standard.log").symlink_to(ignored)
+            (logs / "other.log").write_text("error: ITMS-88888")
+            return subprocess.CompletedProcess(command, 1, "error: exportArchive /private/account")
+        with patch.object(release.subprocess, "run", side_effect=xcode), \
+                self.assertRaises(SystemExit) as failed:
+            release.run_distribution(["xcodebuild", "private-key-id"], "XCODE_DELIVERY")
+        self.assertEqual(str(failed.exception), "[XCODE_DELIVERY] Apple export failed. "
+                         "[SDK] Check the SDK and Xcode versions required for submission. ITMS-90725")
+        self.assertFalse(folders[0].exists())
+
+    def test_export_and_verify_before_exactly_one_internal_delivery(self):
+        for case in ("export failed", "missing IPA", "signature failed", "OK"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                final = root / "Upload.plist"
+                settings = release.export_options("A" * 10, bundle, "fingerprint", "uuid")
+                final.write_bytes(plistlib.dumps(settings))
+                cmd = ["xcodebuild", "-archivePath", "test", "-exportOptionsPlist", str(final),
+                       "-authenticationKeyPath", "mock.p8"]
+                events = []
+                def simulate(args, stage):
+                    events.append(stage)
+                    opts = plistlib.loads(Path(args[args.index("-exportOptionsPlist") + 1]).read_bytes())
+                    if stage == "LOCAL_EXPORT":
+                        self.assertNotIn("-authenticationKeyPath", args)
+                        self.assertEqual(opts, dict(settings, destination="export"))
+                        if case == "export failed":
+                            raise SystemExit("synthetic error")
+                        if case != "missing IPA":
+                            export = Path(args[args.index("-exportPath") + 1])
+                            export.mkdir()
+                            (export / "test.ipa").touch()
+                    else:
+                        self.assertEqual(opts, settings)
+                        self.assertEqual(args, cmd)
+                def verify(ipa, metadata, staging):
+                    self.assertTrue(ipa.exists())
+                    self.assertEqual(metadata, target)
+                    events.append("VERIFY")
+                    if case == "signature failed":
+                        raise SystemExit("bad signature")
+                with patch.object(release, "run_distribution", side_effect=simulate), \
+                        patch.object(release, "check_signed_app", side_effect=verify), redirect_stdout(io.StringIO()):
+                    if case == "OK":
+                        release.distribute(cmd, target)
+                        self.assertEqual(events, ["LOCAL_EXPORT", "VERIFY", "XCODE_DELIVERY"])
+                    else:
+                        with self.assertRaises(SystemExit):
+                            release.distribute(cmd, target)
+                        self.assertNotIn("XCODE_DELIVERY", events)
+                self.assertEqual(list(root.iterdir()), [final])
+
+    def test_signed_product_requires_profile_expected_build_and_valid_codesign(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(release.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            staging = Path(tmp)
+            app = staging / "Payload" / "App.app"
+            app.mkdir(parents=True)
+            with self.assertRaisesRegex(SystemExit, "Missing embedded profile"):
+                release.check_signed_app("test.ipa", target, staging)
+            (app / "embedded.mobileprovision").touch()
+            (app / "Info.plist").write_bytes(plistlib.dumps(dict(target, CFBundleVersion="0")))
+            with self.assertRaisesRegex(SystemExit, "metadata"):
+                release.check_signed_app("test.ipa", target, staging)
+            (app / "Info.plist").write_bytes(plistlib.dumps(target))
+            release.check_signed_app("test.ipa", target, staging)
+            self.assertIn("--verify", run.call_args.args[0])
+            run.side_effect = [subprocess.CompletedProcess([], 0), subprocess.CompletedProcess([], 1)]
+            with self.assertRaisesRegex(SystemExit, "IPA_SIGNATURE"):
+                release.check_signed_app("test.ipa", target, staging)
 
     def test_manual_credentials_required_before_export(self):
         keys = release.SIGNING_KEYS
@@ -278,6 +386,38 @@ class Tests(unittest.TestCase):
                 release.security("Import failed", "import", "-P", "mock-password")
             self.assertEqual(str(stopped.exception), "Import failed")
 
+    def distribution_metadata(self):
+        return dict(target, CFBundleSupportedPlatforms=["iPhoneOS"], NSCameraUsageDescription="camera",
+                    NSPhotoLibraryAddUsageDescription="library", CFBundleExecutable="App",
+                    CFBundlePackageType="APPL", CFBundleName="App", DTSDKName="iphoneos26.5",
+                    UIDeviceFamily=[1, 2], UILaunchStoryboardName="LaunchScreen",
+                    UISupportedInterfaceOrientations=[f"UIInterfaceOrientation{o}" for o in
+                        ("Portrait", "PortraitUpsideDown", "LandscapeLeft", "LandscapeRight")],
+                    CFBundleIcons={"CFBundlePrimaryIcon": {"CFBundleIconName": "AppIcon"}})
+
+    def test_reject_missing_metadata_old_sdk_and_wrong_platform(self):
+        good = self.distribution_metadata()
+        archive.check_distribution_info(good)
+        for key, value in [("DTSDKName", "iphonesimulator26.1"), ("DTSDKName", "iphoneos18.5"),
+                           ("CFBundleName", ""), ("CFBundleIcons", {}), ("UIDeviceFamily", [1]),
+                           ("UISupportedInterfaceOrientations~ipad", []), ("UILaunchStoryboardName", "")]:
+            with self.subTest(field=key), self.assertRaises(SystemExit):
+                archive.check_distribution_info({**good, key: value})
+
+    def test_marketing_icon_dimensions_and_alpha(self):
+        original = ROOT / "ios/App/App/Assets.xcassets/AppIcon.appiconset"
+        archive.check_store_icon(original)
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "Contents.json").write_text(json.dumps({"images": [
+                {"platform": "ios", "filename": "icon.png", "size": "1024x1024"}]}))
+            source = next(original.glob("*.png")).read_bytes()
+            for bad in (source[:25] + b"\x06" + source[26:], source[:16] + b"\0"*4 + source[20:],
+                        source[:33] + b"\0\0\0\0tRNS\0\0\0\0" + source[33:]):
+                (d / "icon.png").write_bytes(bad)
+                with self.assertRaises(SystemExit):
+                    archive.check_store_icon(d)
+
     def test_device_only_and_no_signing_material(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(archive.subprocess, "run") as lipo:
             root = Path(tmp)
@@ -287,9 +427,7 @@ class Tests(unittest.TestCase):
                 (app / resource).touch()
             (app / "PrivacyInfo.xcprivacy").write_bytes(plistlib.dumps({"NSPrivacyTracking": False}))
             (root / "Info.plist").write_bytes(plistlib.dumps({"ApplicationProperties": target}))
-            meta = dict(target, CFBundleSupportedPlatforms=["iPhoneOS"], NSCameraUsageDescription="camera",
-                        NSPhotoLibraryAddUsageDescription="library", CFBundleExecutable="App",
-                        CFBundleIcons={"CFBundlePrimaryIcon": {"CFBundleIconName": "AppIcon"}})
+            meta = self.distribution_metadata()
             (app / "Info.plist").write_bytes(plistlib.dumps(meta))
             with redirect_stdout(io.StringIO()):
                 archive.verify(root, bundle, build)

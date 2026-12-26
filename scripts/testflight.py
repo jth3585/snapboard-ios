@@ -248,6 +248,54 @@ def export_failure(output):
     # Numbers in timestamps, request IDs and paths are not HTTP status codes.
     status = r"""\b(?:HTTP(?:/\d(?:\.\d)?)?|status(?:\s*code)?)\b["'\s:=]+"""
     signals = (
+        ("ICON", r"invalid (?:app store |marketing )?icon|missing (?:required )?(?:app )?icon|"
+         r"missing.{0,75}CFBundleIconName|app icon.{0,100}(?:alpha|transparent)",
+         "Check the store icon and compiled icon metadata."),
+        ("INFO_PLIST", r"(?:invalid|missing|required|unexpected).{0,60}Info\.plist|"
+         r"Info\.plist.{0,80}(?:missing|invalid|required)|missing purpose string",
+         "Check the compiled property list, usage descriptions and launch configuration."),
+        ("SDK", r"SDK version issue|unsupported (?:Xcode|SDK)|built with the iOS .{0,30}SDK",
+         "Check the SDK and Xcode versions required for submission."),
+        ("ORIENTATIONS", r"interface orientations?.{0,100}(?:required|multitasking)|"
+         r"invalid bundle.{0,160}orientations", "Check iPad multitasking orientations."),
+        ("PRIVACY", r"(?:invalid|missing|malformed) privacy manifest|missing API declaration|"
+         r"privacy manifest.{0,120}(?:missing|invalid|required)",
+         "Check the app and embedded SDK privacy declarations."),
+        ("FRAMEWORKS", r"invalid swift support|unexpected Mach-O header|invalid framework|"
+         r"disallowed file|nested bundles|invalid directory|contains disallowed",
+         "Check framework embedding and the package structure."),
+        ("KEYCHAIN", r"errSecAuthFailed|CSSMERR_CSP_NO_USER_INTERACTION|"
+         r"the specified item could not be found in the keychain|keychain.{0,50}(?:denied|locked)",
+         "Check the signing identity in the temporary keychain."),
+        ("SIGNATURE", r"signature (?:is )?(?:invalid|missing)|invalid signature|not signed (?:at all|correctly)|"
+         r"code object is not signed|resource fork|unsealed contents|bundle format unrecognized",
+         "Verify signing of the app and its embedded components."),
+        ("SIGNING_KEY", r"errSecInternalComponent|errSecInteractionNotAllowed|user interaction is not allowed|"
+         r"unable to build chain to self-signed root|CSSMERR_TP_NOT_TRUSTED|"
+         r"codesign.{0,90}(?:failed|error)|failed to (?:code ?sign|sign)\b",
+         "Check local codesign and keychain access."),
+        ("ACCOUNT", r"no accounts?\b(?! for team)|no app store connect access|unable to log in|"
+         r"no .{0,50}provider.{0,40}found|missing app store connect credentials",
+         "Check the App Store Connect account and upload credentials."),
+        ("EXPORT_OPTIONS", r"error (?:in|reading) (?:export options? plist|exportoptionsplist)|"
+         r"requires -allowProvisioningUpdates|invalid export ?options|unsupported distribution method",
+         "Check the Xcode distribution options."),
+        ("ARCHIVE", r"not an iOS app archive|cannot be used for distribution|"
+         r"archive is invalid|no eligible applications|not a single.bundle archive",
+         "Check the iPhone archive and embedded products."),
+        ("ENTITLEMENTS", r"entitlements?.{0,90}(?:invalid|mismatch|not permitted|does not match)|"
+         r"invalid code signing entitlements|doesn.t include the .{0,100}entitlement",
+         "Check signed entitlements against the app profile."),
+        ("BUNDLE_VALIDATION", r"asset validation failed|invalid bundle|invalid binary|"
+         r"invalid app store icon|missing required icon|invalid swift support|"
+         r"invalid executable|missing purpose string|invalid privacy manifest",
+         "Check the submitted app bundle and Apple validation results."),
+        ("NETWORK", r"NSURLErrorDomain|network connection was lost|connection timed out|"
+         r"could not connect to the server|the request timed out|service unavailable",
+         "Check for a delivery record before retrying."),
+        ("DELIVERY", r"upload (?:failed|rejected)|error uploading|failed to upload|"
+         r"unable to upload|transporter error",
+         "Check the build upload history in App Store Connect."),
         ("AGREEMENT", r"program license agreement|PLA update|pending agreement|"
          r"(?:accept|agree to|sign|expired|missing).{0,60}\b(?:agreement|contract)\b",
          "Check pending agreements with the account holder."),
@@ -289,9 +337,96 @@ def export_failure(output):
     )
     messages = [f"[{code}] {hint}" for code, pattern, hint in signals
                 if re.search(pattern, output, re.I)]
+    # Only recognized Apple diagnostic codes, never a raw error line, file path or ID.
+    codes = sorted(set(re.findall(r"\bITMS-[0-9]{5}\b", output)))[:6]
+    if codes:
+        messages.append(" ".join(codes))
+    for domain in ("IDEDistributionErrorDomain", "IDEProvisioningErrorDomain", "NSURLErrorDomain",
+                   "NSOSStatusErrorDomain", "ITunesConnectionOperationErrorDomain", "DVTDeveloperAccountErrorDomain",
+                   "IDEDistributionPipelineErrorDomain", "IDEFoundationErrorDomain",
+                   "NSCocoaErrorDomain", "DVTServicesSessionErrorDomain", "ContentDeliveryErrorDomain"):
+        match = re.search(r"\b" + domain + r"\s+(?:Code=|error )(-?[0-9]{1,6})\b", output)
+        if match:
+            messages.append(f"[{domain} {match.group(1)}]")
     if not messages:
-        messages.append("[UNCLASSIFIED] Check the build status in App Store Connect.")
+        messages.append("[UNCLASSIFIED] No recognized error marker.")
     return "Apple export failed. " + " ".join(messages)
+
+
+def distribution_errors(temp):
+    """Consider only limited diagnostic lines in this invocation's own Xcode log bundle."""
+    lines = []
+    for folder in list(temp.glob("*.xcdistributionlogs"))[:2]:
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        for name in ("IDEDistribution.critical.log", "IDEDistribution.standard.log",
+                     "IDEDistribution.verbose.log"):
+            path = folder / name
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                with path.open("rb") as log:
+                    log.seek(max(0, path.stat().st_size - 512 * 1024))
+                    tail = log.read(512 * 1024).decode(errors="replace")
+            except OSError:
+                continue
+            relevant = [line[:2048] for line in tail.splitlines()
+                        if re.search(r"\berror\b|failed|ITMS-\d+|ErrorDomain|errSec", line, re.I)]
+            lines.extend(relevant[-24:])
+    return "\n".join(lines)
+
+
+def run_distribution(command, stage):
+    # A public job must never stream distribution output or print its arguments.
+    with tempfile.TemporaryDirectory(prefix="sb-dist-") as temp:
+        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                env=dict(os.environ, TMPDIR=temp + os.sep), text=True, errors="replace")
+        if result.returncode:
+            summary = export_failure(result.stdout + "\n" + distribution_errors(Path(temp)))
+            raise SystemExit(f"[{stage}] {summary}")
+
+
+def check_signed_app(ipa, target, staging):
+    unpack = subprocess.run(["/usr/bin/ditto", "-x", "-k", str(ipa), str(staging)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    check(unpack.returncode == 0, "[IPA_CONTENTS] Cannot unpack exported IPA.")
+    applications = list((staging / "Payload").glob("*.app"))
+    check(len(applications) == 1, "[IPA_CONTENTS] Expected one signed app.")
+    app = applications[0]
+    check((app / "embedded.mobileprovision").is_file(), "[IPA_CONTENTS] Missing embedded profile.")
+    try:
+        metadata = plistlib.loads((app / "Info.plist").read_bytes())
+        check(isinstance(metadata, dict), "[IPA_CONTENTS] Invalid exported Info.plist.")
+    except Exception:
+        raise SystemExit("[IPA_CONTENTS] Cannot read exported Info.plist.") from None
+    for key in ("CFBundleIdentifier", "CFBundleShortVersionString", "CFBundleVersion"):
+        check(metadata.get(key) == target[key], "[IPA_CONTENTS] Exported metadata differs from the archive.")
+    verified = subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    check(verified.returncode == 0, "[IPA_SIGNATURE] Local signature verification failed.")
+
+
+def distribute(command, target):
+    # Rehearse the same distribution locally, without uploader credentials. Xcode's
+    # internal-only upload remains the sole operation that can send a build.
+    options_path = Path(command[command.index("-exportOptionsPlist") + 1])
+    options = plistlib.loads(options_path.read_bytes())
+    check(options.get("testFlightInternalTestingOnly") is True and options.get("destination") == "upload"
+          and options.get("method") == "app-store-connect" and options.get("signingStyle") == "manual",
+          "Expected manual internal TestFlight settings.")
+    with tempfile.TemporaryDirectory(dir=options_path.parent) as work:
+        root = Path(work)
+        local_plist = root / "Local.plist"
+        private_file(local_plist, plistlib.dumps(dict(options, destination="export")))
+        export = root / "package"
+        run_distribution(["/usr/bin/xcodebuild", "-exportArchive",
+                          "-archivePath", command[command.index("-archivePath") + 1],
+                          "-exportPath", str(export), "-exportOptionsPlist", str(local_plist)], "LOCAL_EXPORT")
+        ipas = list(export.glob("*.ipa"))
+        check(len(ipas) == 1, "[IPA_CONTENTS] Expected one exported IPA.")
+        check_signed_app(ipas[0], target, root / "contents")
+    print("Local signed IPA verified. Starting internal TestFlight delivery.", flush=True)
+    run_distribution(command, "XCODE_DELIVERY")
 
 
 def main():
@@ -312,11 +447,7 @@ def main():
     with signing_inputs(env["RUNNER_TEMP"], parse_credentials(env), parse_assets(env),
                         env["IOS_BUNDLE_ID"]) as command:
         print("Manual distribution identity and App Store profile matched.", flush=True)
-        # Do not stream Xcode distribution logs or upload an IPA/log artifact from a public repository.
-        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, errors="replace")
-        if result.returncode:
-            raise SystemExit(export_failure(result.stdout))
+        distribute(command, properties)
         print("Xcode reported upload success. Check TestFlight processing in App Store Connect.")
 
 
