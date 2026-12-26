@@ -1,0 +1,44 @@
+name: iOS device archive
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/ios-device.yml'
+      - 'ios/**'
+      - 'scripts/archive-ios.sh'
+      - 'scripts/verify-archive.py'
+      - 'scripts/select-xcode.sh'
+permissions:
+  contents: read
+concurrency:
+  group: ios-device
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.event.repository.visibility == 'public' && github.event.repository.private == false
+    runs-on: macos-26
+    timeout-minutes: 9
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - name: Select Xcode 26
+        run: bash scripts/select-xcode.sh
+      - name: Prepare app
+        run: |
+          npm ci --no-audit --no-fund
+          npm run sync:ios
+          npm run check:ios
+      - name: Build and inspect the unsigned iPhone archive
+        env:
+          IOS_BUILD_NUMBER: ${{ github.run_number }}
+        run: bash scripts/archive-ios.sh
+      - name: Confirm Xcode supports internal TestFlight only
+        run: |
+          xcodebuild -help > "$RUNNER_TEMP/xc-help" 2>&1
+          grep -A2 'testFlightInternalTestingOnly' "$RUNNER_TEMP/xc-help"
+          grep -A2 'authenticationKeyIssuerID' "$RUNNER_TEMP/xc-help" | head -6
