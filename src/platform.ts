@@ -28,7 +28,11 @@ export type Shelf = {
 }
 type Rect = { id: string; x: number; y: number; width: number; height: number }
 interface NativeBridge {
-  addListener(name: 'changed', handler: () => void): Promise<PluginListenerHandle>
+  addListener(
+    name: 'changed',
+    handler: (event?: { copiedId?: string }) => void,
+  ): Promise<PluginListenerHandle>
+  haptic(): Promise<void>
   configure(options: { token: string; url: string; on?: boolean; days: number }): Promise<void>
   gallery(): Promise<Shelf>
   erase(options: { id: string }): Promise<void>
@@ -52,6 +56,15 @@ export const device = android
       : 'iPhone'
     : 'Web'
 export const native = android || ios
+// Optional, foreground-only feedback. Never hold up capture or delivery on a bridge call.
+export function haptic() {
+  if (!native || document.hidden) return
+  try {
+    if (localStorage.haptics !== '0') void Native.haptic().catch(() => {})
+  } catch {
+    // The optional native method may be unavailable on an older install.
+  }
+}
 export const deviceLabel = !native && /iPhone/.test(navigator.userAgent) ? 'iPhone' : device
 export const relay = native
   ? (localStorage.getItem('relay') || import.meta.env.VITE_RELAY_URL || '').replace(/\/$/, '')

@@ -14,7 +14,7 @@ final class SnapController: CAPBridgeViewController {
 final class SnapPlugin: CAPPlugin, CAPBridgedPlugin, UIDragInteractionDelegate {
     let identifier = "SnapPlugin"
     let jsName = "Snap"
-    let pluginMethods: [CAPPluginMethod] = ["store", "gallery", "copy", "erase", "frames", "direct", "exportPhoto"].map {
+    let pluginMethods: [CAPPluginMethod] = ["store", "gallery", "copy", "erase", "frames", "direct", "exportPhoto", "haptic"].map {
         CAPPluginMethod(name: $0, returnType: CAPPluginReturnPromise)
     }
     private var tiles: [(CGRect, URL)] = []
@@ -94,6 +94,15 @@ final class SnapPlugin: CAPPlugin, CAPBridgedPlugin, UIDragInteractionDelegate {
             clipboard.setItems([["public.jpeg": data]], options: [.localOnly: local])
             if clipboard.changeCount != previous { call.resolve() }
             else { call.reject("Clipboard unavailable") }
+        }
+    }
+
+    @objc func haptic(_ call: CAPPluginCall) {
+        DispatchQueue.main.async {
+            if self.bridge?.webView?.window?.windowScene?.activationState == .foregroundActive {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
+            call.resolve()
         }
     }
 

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { ArrowLeft, BookOpen, Settings, X, CameraOff, RotateCw } from 'lucide-react'
-import { android, type Pair } from './platform'
+import { type Pair } from './platform'
 
 export type Connected = {
   pair: Pair
@@ -12,7 +12,7 @@ export function Brand() {
   return (
     <div className="brand">
       <img src="/logo.svg" alt="" />
-      {android ? 'SnapBoard Lab' : 'SnapBoard'}
+      <span>SnapBoard</span>
     </div>
   )
 }
@@ -36,9 +36,9 @@ export function Header({
           <Brand />
         )}
         <div className="rail actions">
-          <button className="help" onClick={guide}>
+          <button className="help" aria-label="사용 가이드" onClick={guide}>
             <BookOpen size={17} />
-            사용 가이드
+            <span>사용 가이드</span>
           </button>
           <button className="icon" aria-label="설정" onClick={settings}>
             <Settings size={21} />
@@ -48,17 +48,8 @@ export function Header({
     </header>
   )
 }
-export function Sheet({
-  title,
-  children,
-  close,
-  wide = false,
-}: {
-  title: string
-  children: ReactNode
-  close: () => void
-  wide?: boolean
-}) {
+type DialogProps = { title: string; children: ReactNode; close: () => void; className?: string }
+export function Dialog({ title, children, close, className = '' }: DialogProps) {
   const ref = useRef<HTMLDialogElement>(null)
   useEffect(() => {
     ref.current?.showModal()
@@ -68,7 +59,8 @@ export function Sheet({
   return (
     <dialog
       ref={ref}
-      className={wide ? 'wide' : ''}
+      aria-label={title}
+      className={className}
       onCancel={(e) => {
         e.preventDefault()
         close()
@@ -77,6 +69,13 @@ export function Sheet({
         if (e.target === ref.current) close()
       }}
     >
+      {children}
+    </dialog>
+  )
+}
+export function Sheet({ title, children, close, className }: DialogProps) {
+  return (
+    <Dialog title={title} close={close} className={className}>
       <div className="dialog-inner">
         <div className="rail sheet-top">
           <h2>{title}</h2>
@@ -86,7 +85,7 @@ export function Sheet({
         </div>
         {children}
       </div>
-    </dialog>
+    </Dialog>
   )
 }
 export function Toggle({ on, change, label }: { on: boolean; change: () => void; label: string }) {

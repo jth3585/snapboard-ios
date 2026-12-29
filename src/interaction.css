@@ -1,0 +1,338 @@
+/* Small, local cues keep the board and its edges visible during bursts. */
+
+.camera .shutter {
+  border-width: 3px;
+  padding: 5px;
+  width: 80px;
+  height: 80px;
+  background-color: #fffef9;
+}
+.camera .shutter[data-pressed='true'] {
+  border-color: #ff8b68;
+  background-color: #ff582d;
+  transform: scale(0.94);
+}
+.view .flash {
+  pointer-events: none;
+  background: transparent;
+  box-shadow:
+    inset 0 0 0 3px #fff5e8,
+    inset 0 0 24px #ffcd9b6e;
+  opacity: 0;
+}
+.view .focus {
+  pointer-events: none;
+  border: 0;
+  border-radius: 13px;
+  background:
+    linear-gradient(#ffad57, #ffad57) center / 11px 1.5px no-repeat,
+    linear-gradient(#ffad57, #ffad57) center / 1.5px 11px no-repeat;
+  filter: drop-shadow(0 1px 2px #17152488);
+}
+.focus::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border: 2.5px solid #ffad57;
+  border-radius: inherit;
+  clip-path: polygon(
+    0 0,
+    32% 0,
+    32% 32%,
+    68% 32%,
+    68% 0,
+    100% 0,
+    100% 32%,
+    68% 32%,
+    68% 68%,
+    100% 68%,
+    100% 100%,
+    68% 100%,
+    68% 68%,
+    32% 68%,
+    32% 100%,
+    0 100%,
+    0 68%,
+    32% 68%,
+    32% 32%,
+    0 32%
+  );
+}
+.zooms {
+  --step: 0px;
+  border: 1px solid #ffffff1f;
+  box-shadow: 0 3px 12px #11152420;
+}
+.zooms[data-zoom='1.5'] {
+  --step: 47px;
+}
+.zooms[data-zoom='2'] {
+  --step: 94px;
+}
+.zooms[data-zoom='3'] {
+  --step: 141px;
+}
+.zooms::before {
+  content: '';
+  position: absolute;
+  left: 4px;
+  top: 4px;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: #ff6737;
+  transform: translateX(var(--step));
+}
+.zooms button {
+  position: relative;
+}
+.zooms button[aria-pressed='true'] {
+  background: transparent;
+}
+.camera .recent-btn {
+  isolation: isolate;
+}
+.recent-btn[data-stacked='true']::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  transform: translate(-4px, -3px) rotate(-9deg);
+  background: #4a4a43;
+  border-radius: 12px;
+  border: 1px solid #908e80;
+}
+.recent-btn img {
+  background: #171815;
+}
+.recent-btn[data-state='copied'] img,
+.recent-btn[data-state='direct'] img {
+  border-color: #66dfc1;
+}
+.recent-btn[data-state='saved'] img {
+  border-color: #deded4;
+}
+.recent-btn[data-state='sending']::after,
+.recent-btn[data-state='preparing']::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border: 2px solid #ffad84;
+  border-radius: 15px;
+  pointer-events: none;
+}
+.queued-count {
+  background: #ae421e;
+  z-index: 1;
+}
+.feedback .receipt-icon,
+.preparing {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.feedback[data-state='sending'],
+.feedback[data-state='preparing'] {
+  color: #e0dfd9;
+  background: transparent;
+}
+.job .receipt svg {
+  color: var(--dot);
+}
+.job button.link {
+  padding: 0 5px;
+}
+.touch-option {
+  margin-top: 10px;
+}
+.touch-option .setting {
+  min-height: 62px;
+}
+.touch-option .setting p {
+  font-size: 13px;
+  margin: 3px 0 0;
+  color: var(--muted);
+}
+.touch-option .switch {
+  position: relative;
+}
+.touch-option .switch::before {
+  content: '';
+  position: absolute;
+  inset: -8px 0;
+}
+.arrival {
+  position: fixed;
+  top: calc(var(--top) + 76px);
+  left: 0;
+  right: 0;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 2;
+}
+.arrival button {
+  pointer-events: auto;
+  color: white;
+  background: var(--primary);
+  min-height: 44px;
+  box-shadow: 0 6px 22px #17144330;
+  border-radius: 24px;
+  font-size: 15px;
+  padding-inline: 16px;
+  gap: 6px;
+}
+.tile .photo:active:not(:disabled) {
+  transform: none;
+}
+.tile .photo:active:not(:disabled) img {
+  filter: brightness(0.9);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .camera .shutter {
+    transition:
+      background-color 0.1s,
+      transform 0.12s,
+      border-color 0.16s;
+  }
+  .view .flash {
+    animation: edge-light 0.26s ease-out;
+  }
+  .view .focus {
+    animation: focus-in 0.8s ease-out;
+  }
+  .zooms::before {
+    transition: transform 0.17s cubic-bezier(0.22, 0.8, 0.32, 1);
+  }
+  .recent-btn img {
+    animation: thumbnail-in 0.19s ease-out;
+  }
+  .feedback[data-state='copied'] .receipt-icon,
+  .feedback[data-state='direct'] .receipt-icon,
+  .feedback[data-state='saved'] .receipt-icon,
+  .failure-count,
+  .tile.marked .pending {
+    animation: stamp 0.22s ease-out;
+  }
+  .arrival button,
+  .toast {
+    animation: notice 0.18s ease-out;
+  }
+  dialog[open] .dialog-inner {
+    animation: panel-in 0.17s ease-out;
+  }
+  .full[data-slide='left'] {
+    --offset: 18px;
+    animation: page-in 0.16s ease-out;
+  }
+  .full[data-slide='right'] {
+    --offset: -18px;
+    animation: page-in 0.16s ease-out;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .view .flash {
+    display: none;
+  }
+  .camera .shutter:active:not(:disabled),
+  .role:hover,
+  .role:hover svg:last-child {
+    transform: none;
+  }
+}
+@keyframes edge-light {
+  from {
+    opacity: 0.9;
+  }
+  to {
+    opacity: 0;
+  }
+}
+@keyframes focus-in {
+  from {
+    transform: translate(-50%, -50%) scale(1.35);
+    opacity: 0.4;
+  }
+  20%,
+  72% {
+    transform: translate(-50%, -50%) scale(1);
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+@keyframes stamp {
+  from {
+    transform: scale(0.8);
+    opacity: 0.4;
+  }
+  62% {
+    transform: scale(1.06);
+  }
+}
+@keyframes thumbnail-in {
+  from {
+    transform: translateY(-4px) scale(0.92);
+    opacity: 0.7;
+  }
+}
+@keyframes notice {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes panel-in {
+  from {
+    opacity: 0.75;
+    transform: translateY(5px);
+  }
+}
+@keyframes page-in {
+  from {
+    opacity: 0.8;
+    transform: translateX(var(--offset));
+  }
+}
+@media (orientation: landscape) and (max-height: 540px) {
+  .camera {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 154px;
+    grid-template-rows: auto minmax(0, 1fr);
+    padding: 0 env(safe-area-inset-right) 0 env(safe-area-inset-left);
+  }
+  .camera .cam-top {
+    padding: 6px 14px;
+  }
+  .camera .cam-bottom {
+    grid-column: 2;
+    grid-row: 1 / 3;
+    justify-content: center;
+    padding: 8px 6px var(--bottom);
+  }
+  .shutter-row {
+    flex-direction: column;
+    height: min(68vh, 256px);
+    width: auto;
+  }
+  .camera .feedback {
+    min-height: 44px;
+    height: auto;
+    font-size: 14px;
+    line-height: 1.35;
+    padding: 0 3px;
+    margin-bottom: 6px;
+  }
+  .camera .zooms {
+    right: 8px;
+    bottom: 50%;
+    transform: translateY(50%);
+    flex-direction: column;
+  }
+  .camera .zooms::before {
+    transform: translateY(var(--step));
+  }
+  .camera .feedback .receipt-icon svg {
+    display: block;
+  }
+}

@@ -19,15 +19,21 @@ assert.match(plist, /NSCameraUsageDescription/)
 assert.match(plist, /NSPhotoLibraryAddUsageDescription/)
 assert.doesNotMatch(plist, /NSAllowsArbitraryLoads|NSMicrophoneUsageDescription/)
 assert.match(bridge, /registerPluginInstance\(SnapCamera\(\)\)/)
+assert.match(bridge, /@objc func haptic\(/)
+assert.match(bridge, /let pluginMethods[^\n]*"haptic"/)
 assert.doesNotMatch(camera, /PHPhotoLibrary|UIImageWriteToSavedPhotosAlbum/)
-for (const action of ['start', 'stop', 'layout', 'zoom', 'focus', 'shoot']) {
+for (const action of ['start', 'stop', 'layout', 'zoom', 'focus', 'sample', 'shoot']) {
   assert.ok(camera.includes('@objc func ' + action + '('))
 }
+assert.match(camera, /CIPerspectiveCorrection/)
+assert.match(camera, /AVCaptureVideoDataOutput/)
 const web = join(app, 'public')
 const entry = read(join(web, 'index.html')).match(/src="\/(assets\/[\w-]+\.js)"/)?.[1]
 assert.ok(entry && existsSync(join(web, entry)))
 const code = read(join(web, entry))
 assert.match(code, /SnapCamera/)
+assert.ok(code.includes('햅틱 피드백'))
+assert.ok(code.includes('자동 크롭') && code.includes('일반 촬영'))
 assert.ok(code.includes('릴레이 서버 연결'))
 for (const name of readdirSync(web, { recursive: true })) {
   if (!/\.(js|json|html)$/.test(name)) continue

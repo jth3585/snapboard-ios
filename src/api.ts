@@ -1,5 +1,6 @@
 import { useEffect } from 'react'
-import { relay } from './platform'
+import { deviceLabel, needsHost, relay, type Pair } from './platform'
+import type { RelayInvite } from './invite'
 
 export type Item = { id: string; seq: number; ready: boolean; copy: boolean; grant: string; until: number }
 export type State = {
@@ -12,7 +13,37 @@ export type State = {
   receipts?: { id: string; receipt: 'saved' | 'copied'; relayMs?: number | null }[]
 }
 export class APIError extends Error {}
-export async function request<T = void>(
+export function request<T = void>(
+  path: string,
+  token = '',
+  method = 'GET',
+  body?: unknown,
+  signal?: AbortSignal,
+  grant?: Item,
+): Promise<T> {
+  return requestAt<T>(relay, path, token, method, body, signal, grant)
+}
+
+// Only an explicit first pairing may use a QR-supplied origin. No account
+// token, stored photo or server credentials are attached to this request.
+export async function joinNewRelay({ origin, qr }: RelayInvite, signal: AbortSignal): Promise<Pair> {
+  if (!needsHost || localStorage.send || localStorage.receive || localStorage.relay)
+    throw new APIError('ALREADY_CONFIGURED')
+  const result = await requestAt<Pair>(origin, 'join', '', 'POST', { device: deviceLabel, qr }, signal)
+  if (
+    !result ||
+    typeof result.token !== 'string' ||
+    !/^[a-zA-Z0-9_-]{43}$/.test(result.token) ||
+    typeof result.peer !== 'string' ||
+    !result.peer.trim() ||
+    result.peer.length > 64
+  )
+    throw new APIError('INVALID_REPLY')
+  return { token: result.token, peer: result.peer }
+}
+
+async function requestAt<T>(
+  origin: string,
   path: string,
   token = '',
   method = 'GET',
@@ -35,7 +66,8 @@ export async function request<T = void>(
     const data = body instanceof Blob ? body : body ? JSON.stringify(body) : undefined
     if (typeof data === 'string') headers.set('Content-Type', 'application/json')
     if (data instanceof Blob && path.includes('?delayed')) headers.set('X-Delayed', '1')
-    const res = await fetch(relay + '/api/' + path, {
+    const res = await fetch(origin + '/api/' + path, {
+      credentials: origin === relay ? 'same-origin' : 'omit',
       signal: controller.signal,
       headers,
       body: data,

@@ -32,11 +32,12 @@ async function boot(page: Page, mode = 'native') {
         Capacitor: {
           PluginHeaders: [
             { name: 'SnapCamera', methods: methods(['start', 'layout', 'stop', 'zoom', 'focus', 'shoot']) },
-            { name: 'Snap', methods: methods(['exportPhoto', 'direct']) },
+            { name: 'Snap', methods: methods(['exportPhoto', 'direct', 'haptic']) },
           ],
           nativePromise: async (_: string, method: string, args: Record<string, number>) => {
             seen.push({ method, args })
             if (method === 'start' && mode === 'unavailable') throw Error('No camera')
+            if (method === 'haptic' && mode === 'noHaptics') throw Error('no hardware')
             if (method !== 'shoot') return
             const index = ++n
             if (index === 1 && mode === 'busy') throw Error('busy')
@@ -137,8 +138,10 @@ test('a rejected shutter does not block the next upload', async ({ page }) => {
   const { preview } = await boot(page, 'busy')
   await button(page, '촬영').click()
   await expect(page.getByText(/촬영에 실패했어요/)).toBeVisible()
+  expect(await calls(page, 'haptic')).toHaveLength(0)
   await button(page, '촬영').click()
   await expect.poll(() => preview).toEqual([2])
+  expect(await calls(page, 'haptic')).toHaveLength(1)
 })
 
 test('when the native camera cannot start, WebKit capture is used', async ({ page }) => {
@@ -181,7 +184,7 @@ test('Apple direct mode bypasses relay uploads', async ({ page }) => {
   expect([...preview, ...full]).toEqual([])
 })
 
-test('unconfigured iPhone requires a trusted HTTPS host before pairing', async ({ page }) => {
+test('manual code fallback on a new iPhone requires a trusted HTTPS host', async ({ page }) => {
   await page.addInitScript(() => {
     Object.assign(window, { webkit: { messageHandlers: { bridge: {} } } })
   })
@@ -194,6 +197,7 @@ test('unconfigured iPhone requires a trusted HTTPS host before pairing', async (
   })
   await page.goto('/')
   await page.getByRole('button', { name: /촬영하기/ }).click()
+  await button(page, '6자리 코드로 연결').click()
   await expect(page.getByText('릴레이 서버 연결')).toBeVisible()
   const input = page.locator('input[type=url]')
   for (const invalid of [
@@ -209,7 +213,52 @@ test('unconfigured iPhone requires a trusted HTTPS host before pairing', async (
   await button(page, '저장하기').click()
   await expect(page.getByText('릴레이 서버 연결')).toHaveCount(0)
   expect(await page.evaluate(() => localStorage.relay)).toBe(relay)
-  await page.getByRole('button', { name: /촬영하기/ }).click()
   await expect(page.getByLabel('또는 6자리 코드 입력')).toBeVisible()
   expect(external).toEqual([])
+})
+
+test('viewfinder grid persists without intercepting focus; new shots show progress', async ({ page }) => {
+  await boot(page)
+  await expect(page.locator('.camera-grid')).toHaveCount(0)
+  await button(page, '촬영 옵션').click()
+  await page.getByRole('switch', { name: '촬영 격자선' }).click()
+  await page.keyboard.press('Escape')
+  await page.reload()
+  await expect(page.locator('.camera-grid')).toBeVisible()
+  await page.locator('.view').click({ position: { x: 50, y: 90 } })
+  await expect.poll(() => calls(page, 'focus')).toEqual([{ x: 50, y: 90 }])
+  await button(page, '촬영').click()
+  await expect(page.locator('.feedback')).toHaveText('사진 처리 중…')
+  await expect(page.locator('.feedback')).toHaveText('태블릿 클립보드 복사됨')
+})
+
+test('햅틱 피드백은 촬영 성공 시 한 번만 요청하며 꺼 둔 설정은 유지된다', async ({ page }) => {
+  const { full } = await boot(page)
+  await button(page, '촬영').click()
+  await expect.poll(() => full.length).toBe(1)
+  expect(await calls(page, 'haptic')).toHaveLength(1)
+  await button(page, '설정').click()
+  await page.getByRole('switch', { name: '햅틱 피드백' }).click()
+  await page.reload()
+  await button(page, '설정').click()
+  await expect(page.getByRole('switch', { name: '햅틱 피드백' })).not.toBeChecked()
+  await button(page, '닫기').click()
+  await button(page, '촬영').click()
+  await expect.poll(() => full.length).toBe(2)
+  expect(await calls(page, 'haptic')).toHaveLength(0)
+})
+
+test('햅틱 미지원과 동작 줄이기 설정에서도 연속 촬영 상태를 구분한다', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  const { full } = await boot(page, 'noHaptics')
+  await page.locator('.shutter').evaluate((b: HTMLButtonElement) => {
+    b.click()
+    b.click()
+  })
+  await expect(page.locator('.queued-count')).toHaveText('2')
+  await expect(page.locator('.flash')).not.toBeVisible()
+  await expect.poll(() => full.length).toBe(2)
+  await expect(page.locator('.feedback')).toHaveText('태블릿 클립보드 복사됨')
+  await expect(page.locator('.queued-count')).toHaveCount(0)
+  await expect(page.locator('.recent-btn')).toHaveAttribute('data-stacked', 'true')
 })

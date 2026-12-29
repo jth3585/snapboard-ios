@@ -1,18 +1,7 @@
 import { useEffect, useCallback, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import {
-  ArrowRight,
-  ArrowLeftRight,
-  BookOpen,
-  ChevronRight,
-  MonitorSmartphone,
-  RefreshCw,
-  Settings,
-  ShieldCheck,
-  Trash2,
-  Unlink,
-  Wifi,
-} from 'lucide-react'
+import { ArrowRight, Smartphone, Tablet, ShieldCheck } from 'lucide-react'
+import { Preferences } from './Preferences'
 import { Artwork } from './Artwork'
 import { Header, Sheet } from './ui'
 import { takeInvitation } from './invite'
@@ -22,9 +11,7 @@ import {
   deviceLabel,
   clearJobs,
   erase,
-  ios,
   Native,
-  native,
   needsHost,
   relay,
   shelf,
@@ -36,58 +23,57 @@ import Sender from './Sender'
 import Gallery from './Gallery'
 import 'pretendard/dist/web/variable/pretendardvariable.css'
 import './style.css'
+import './workspace.css'
+import './design.css'
+import './interaction.css'
+import './board/finder.css'
 
 function Home({ choose }: { choose: (r: Role) => void }) {
   return (
     <main className="home">
-      <div className="intro">
+      <Artwork />
+      <section className="role-picker">
         <h1>이 기기로 무엇을 할까요?</h1>
-        <p>스마트폰으로 찍고, 태블릿에 바로 붙여넣으세요.</p>
-      </div>
-      <div className="roles">
-        {(['send', 'receive'] as const).map((role) => {
-          const rx = role === 'receive'
-          return (
-            <button key={role} onClick={() => choose(role)} className={'role ' + role}>
-              <div className="illustration">
-                <Artwork receive={rx} />
-              </div>
-              <div className="description">
+        <div className="roles">
+          {(['send', 'receive'] as const).map((role) => {
+            const rx = role === 'receive'
+            const Device = rx ? Tablet : Smartphone
+            return (
+              <button key={role} onClick={() => choose(role)} className={'role ' + role}>
+                <Device size={28} strokeWidth={1.65} />
                 <div>
-                  <span className="tag">{rx ? '태블릿' : '스마트폰'}</span>
+                  <span>{rx ? '태블릿' : '스마트폰'}</span>
                   <h2>{rx ? '받기' : '촬영하기'}</h2>
-                  <p>{rx ? '사진을 받아 자동으로 복사해요' : '사진을 찍어 태블릿으로 보내요'}</p>
+                  <p>{rx ? '받은 사진을 클립보드에 복사해요' : '찍은 사진을 태블릿으로 보내요'}</p>
                 </div>
-                <span className="arrow">
-                  <ArrowRight size={23} strokeWidth={2.3} />
-                </span>
-              </div>
-            </button>
-          )
-        })}
-      </div>
-      <p className="change-hint">
-        <ArrowLeftRight size={16} />
-        설정에서 언제든 역할을 변경할 수 있어요
-      </p>
+                <ArrowRight size={22} strokeWidth={1.6} />
+              </button>
+            )
+          })}
+        </div>
+        <p className="change-hint">설정에서 언제든 역할을 바꿀 수 있어요.</p>
+      </section>
     </main>
   )
 }
 type Page = 'guide' | 'settings' | 'host' | 'unpair' | 'replace' | 'empty' | 'android' | 'ipad' | 'swap'
 const guides = {
   guide: [
-    '두 기기에서 시작하기',
-    ['태블릿에서 ‘받기’ 선택', 'QR 코드와 6자리 연결 코드가 나타나요.'],
-    ['스마트폰에서 ‘촬영하기’ 선택', '태블릿의 QR 코드를 스캔하거나 3분 안에 코드를 입력하세요.'],
+    '두 기기 연결하기',
+    ['태블릿에서 ‘받기’ 선택', '내 태블릿에 QR 코드와 6자리 연결 코드가 나타나요.'],
+    [
+      '스마트폰에서 ‘촬영하기’ 선택',
+      '3분 안에 태블릿의 QR 코드를 스캔하세요. 같은 서버를 쓰고 있다면 6자리 코드로도 연결할 수 있어요.',
+    ],
     [
       '촬영하고 바로 붙여넣기',
       '셔터를 누르고 복사 완료가 뜨면 필기앱에서 붙여넣으세요. 이전 사진은 갤러리에서 탭하면 다시 복사돼요.',
     ],
   ],
   android: [
-    '갤럭시탭 자동 수신',
+    '갤럭시탭 모드 및 루틴',
     [
-      '루틴 만들기',
+      '필기앱을 열 때만 받고 싶다면',
       '설정 → 모드 및 루틴 → 루틴에서 +를 누르세요. 조건에서 ‘앱 실행’을 고르고 필기앱을 선택하세요.',
     ],
     [
@@ -174,6 +160,7 @@ function App() {
   const [pair, setPair] = useState(() => storedPair(role))
   const [local, setLocal] = useState(false)
   const [page, setPage] = useState<Page>()
+  const [fromSettings, setFromSettings] = useState(false)
   const [days, setDays] = useState(Number(localStorage.days || 0))
   const [refresh, setRefresh] = useState(0)
   const [toast, setToast] = useState(''),
@@ -187,10 +174,11 @@ function App() {
   }, [])
   function open(p?: Page) {
     setError('')
+    setFromSettings(page === 'settings')
     setPage(p)
   }
   function choose(next: Role | null) {
-    if (next && needsHost) {
+    if (next && needsHost && (next === 'receive' || storedPair('send') || storedPair('receive'))) {
       open('host')
       return
     }
@@ -202,8 +190,22 @@ function App() {
     open()
   }
   const paired = useCallback(
-    (next: Pair) => {
+    (next: Pair, origin?: string) => {
       if (!role) return
+      if (origin) {
+        if (
+          role !== 'send' ||
+          !needsHost ||
+          localStorage.send ||
+          localStorage.receive ||
+          localStorage.relay
+        )
+          throw new APIError('ALREADY_CONFIGURED')
+        localStorage.relay = origin
+        localStorage.setItem('send', JSON.stringify(next))
+        location.reload()
+        return
+      }
       localStorage.setItem(role, JSON.stringify(next))
       if (role === 'receive') localStorage.receiving = '1'
       setPair(next)
@@ -261,6 +263,7 @@ function App() {
   const back = () => open()
   const settings = () => open('settings')
   const guide = () => open('guide')
+  const closeDetail = fromSettings ? settings : back
   const connected = { settings, notify, revoked, pair: pair || { token: '', peer: '' } }
   const connectedView = role && (pair || local)
   const g = page === 'guide' || page === 'android' || page === 'ipad' ? guides[page] : undefined
@@ -297,7 +300,13 @@ function App() {
       {!role ? (
         <Home choose={choose} />
       ) : !connectedView ? (
-        <Pairing role={role} done={paired} local={() => setLocal(true)} />
+        <Pairing
+          role={role}
+          done={paired}
+          local={() => setLocal(true)}
+          manual={() => open('host')}
+          paused={!!page}
+        />
       ) : role === 'send' ? (
         <Sender {...connected} />
       ) : (
@@ -310,7 +319,7 @@ function App() {
         />
       )}
       {g && (
-        <Sheet title={g[0]} close={back}>
+        <Sheet title={g[0]} close={closeDetail} className="guide-sheet">
           {[g[1], g[2], g[3]].map(([title, desc], i) => (
             <div key={title} className="step">
               <b>{i + 1}</b>
@@ -323,8 +332,8 @@ function App() {
           {page === 'guide' && (
             <div className="note">
               <ShieldCheck size={20} />
-              기본 사진첩에 저장하지 않아요. 수신 확인 뒤 서버 사진을 삭제해요. 미수신 사진은 24시간 후
-              접근을 차단하고 다음 정리 작업에서 삭제해요. 테스트에는 민감한 자료를 피하세요.
+              기본 설정에서는 사진첩에 저장하지 않아요. 수신 확인 뒤 서버 사진을 삭제해요. 미수신 사진은
+              24시간 후 접근을 차단하고 다음 정리 작업에서 삭제해요. 테스트에는 민감한 자료를 피하세요.
             </div>
           )}
           {page === 'android' && android && (
@@ -357,97 +366,21 @@ function App() {
         </Sheet>
       )}
       {page === 'settings' && (
-        <Sheet title="설정" close={back}>
-          {role && (
-            <>
-              <h3>기기 관리</h3>
-              <div className="setting">
-                <span>현재 역할</span>
-                <b>{role === 'send' ? '촬영하기' : '받기'}</b>
-              </div>
-              {pair && (
-                <>
-                  <div className="setting">
-                    <span>연결한 기기</span>
-                    <b>{pair.peer}</b>
-                  </div>
-                  <button className="setting" onClick={() => open('replace')}>
-                    <RefreshCw />
-                    다른 기기 연결
-                    <ChevronRight />
-                  </button>
-                  <button className="setting" onClick={() => open('unpair')}>
-                    <Unlink />
-                    연결 해제
-                    <ChevronRight />
-                  </button>
-                </>
-              )}
-              <button className="setting" onClick={() => open('swap')}>
-                <ArrowLeftRight />
-                역할 변경
-                <ChevronRight />
-              </button>
-            </>
-          )}
-          {role === 'receive' && (
-            <>
-              <h3>갤러리 관리</h3>
-              <label className="setting">
-                자동 정리
-                <select
-                  value={days}
-                  onChange={(e) => {
-                    localStorage.days = e.target.value
-                    setDays(Number(e.target.value))
-                  }}
-                >
-                  <option value="0">안 함</option>
-                  <option value="7">7일 후 삭제</option>
-                  <option value="30">30일 후 삭제</option>
-                </select>
-              </label>
-              <button className="setting danger" onClick={() => open('empty')}>
-                <Trash2 />
-                갤러리 전체 비우기
-                <ChevronRight />
-              </button>
-            </>
-          )}
-          <h3>도움말</h3>
-          <button className="setting" onClick={guide}>
-            <BookOpen />
-            사용 가이드
-            <ChevronRight />
-          </button>
-          {!ios && (
-            <button className="setting" onClick={() => open('android')}>
-              <Settings />
-              갤럭시탭 모드 및 루틴 (선택)
-              <ChevronRight />
-            </button>
-          )}
-          {!android && (
-            <button className="setting" onClick={() => open('ipad')}>
-              <MonitorSmartphone />
-              iPad 멀티태스킹
-              <ChevronRight />
-            </button>
-          )}
-          {native && (
-            <button className="setting" onClick={() => open('host')}>
-              <Wifi />
-              릴레이 서버 주소
-              <ChevronRight />
-            </button>
-          )}
-          <small className="version">{android ? 'SnapBoard Lab 1.0.3' : 'SnapBoard 1.0.5'}</small>
-        </Sheet>
+        <Preferences
+          role={role}
+          pair={pair}
+          days={days}
+          setDays={setDays}
+          open={open}
+          close={back}
+          version={android ? 'SnapBoard Lab 1.0.4-lab' : 'SnapBoard 1.0.5'}
+        />
       )}
       {page === 'host' && (
-        <Sheet title="릴레이 서버 연결" close={back}>
+        <Sheet title="릴레이 서버 연결" close={closeDetail}>
           <p>두 기기에 같은 SnapBoard HTTPS 서버 주소를 입력하세요. 신뢰할 수 있는 서버만 사용하세요.</p>
           <input
+            aria-label="릴레이 서버 주소"
             type="url"
             placeholder="https://snap.example.com"
             value={host}

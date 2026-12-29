@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Check, Clipboard, Expand, Images, LoaderCircle, Settings, Trash2, Unplug } from 'lucide-react'
+import { ArrowUp, Check, ChevronDown, Expand, Images, LoaderCircle, Settings, Unplug } from 'lucide-react'
 import {
   android,
   copy,
   day,
   erase,
+  haptic,
   ios,
   Native,
   previewURL,
@@ -15,8 +16,27 @@ import {
   type Photo,
 } from './platform'
 import { download, request, useWatch, type State } from './api'
-import { Brand, Sheet, Status, Toggle, type Connected } from './ui'
+import { useTransient } from './feedback'
+import { PhotoViewer, PhotoTime } from './PhotoViewer'
+import { Brand, Status, Toggle, type Connected } from './ui'
 
+function GridIcon({ size }: { size: 2 | 3 }) {
+  const stride = 18 / size
+  return (
+    <svg aria-hidden="true" className="grid-icon" width="20" height="20" viewBox="0 0 20 20">
+      {Array.from({ length: size * size }, (_, index) => (
+        <rect
+          key={index}
+          rx=".7"
+          width={stride - 2.2}
+          height={stride - 2.2}
+          x={2.1 + (index % size) * stride}
+          y={2.1 + Math.floor(index / size) * stride}
+        />
+      ))}
+    </svg>
+  )
+}
 type Props = Connected & { days: number; connect: () => void; refresh: number }
 export default function Gallery({ pair, settings, notify, revoked, days, connect, refresh }: Props) {
   const { token } = pair
@@ -25,8 +45,42 @@ export default function Gallery({ pair, settings, notify, revoked, days, connect
   const [online, setOnline] = useState(false)
   const [items, setItems] = useState<Photo[]>([])
   const [view, setView] = useState<Photo>()
-  const [marked, setMarked] = useState(''),
-    [issue, setIssue] = useState('')
+  const [large, setLarge] = useState(localStorage.gallerySize === 'large')
+  const [details, setDetails] = useState(false)
+  const photos = view ? items.filter((p) => !p.pending) : []
+  const index = photos.findIndex((p) => p.id === view?.id)
+  useEffect(() => {
+    if (view && index < 0) setView(undefined)
+  }, [view, index])
+  const [marked, show] = useTransient<string>(2000)
+  const [issue, setIssue] = useState('')
+  // Pin the first tile while browsing older rows. Prepending a partial row
+  // would otherwise move every tap target sideways, even with scroll anchoring.
+  const [head, setHead] = useState<string>()
+  const first = items[0]?.id
+  const ahead = head
+    ? Math.max(
+        0,
+        items.findIndex((p) => p.id === head),
+      )
+    : 0
+  useEffect(() => {
+    function onScroll() {
+      if (window.scrollY < 60) setHead(undefined)
+      else if (window.scrollY > 190) setHead((prev) => prev ?? first)
+    }
+    if (head && !items.some((p) => p.id === head)) setHead(undefined)
+    onScroll()
+    window.addEventListener('scroll', onScroll, { passive: true })
+    return () => window.removeEventListener('scroll', onScroll)
+  }, [first, head, items])
+  function revealNewest() {
+    setHead(undefined)
+    window.scrollTo({
+      top: 0,
+      behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
+    })
+  }
   const pending = useRef(new Map<string, Photo>())
   const previous = useRef('')
   const reload = useCallback(
@@ -67,7 +121,13 @@ export default function Gallery({ pair, settings, notify, revoked, days, connect
     const update = () => {
       if (active && !document.hidden) reload().catch(() => setIssue('갤러리를 확인해 주세요.'))
     }
-    const listener = android ? Native.addListener('changed', update) : undefined
+    const listener = android
+      ? Native.addListener('changed', (event) => {
+          if (event?.copiedId) {
+            if (active && !document.hidden) show(event.copiedId)
+          } else update()
+        })
+      : undefined
     document.addEventListener('visibilitychange', update)
     const run = async () => {
       if (android && token) await Native.configure({ token, url: relay, days })
@@ -87,7 +147,7 @@ export default function Gallery({ pair, settings, notify, revoked, days, connect
       listener?.then((l) => l.remove())
       document.removeEventListener('visibilitychange', update)
     }
-  }, [reload, refresh, token, days])
+  }, [reload, refresh, token, days, show])
   useEffect(() => {
     if (!ios) return
     function update() {
@@ -101,19 +161,19 @@ export default function Gallery({ pair, settings, notify, revoked, days, connect
           })
       Native.frames({ rects })
     }
+    const observer = new ResizeObserver(update)
+    const stream = document.querySelector('.stream')
+    if (stream) observer.observe(stream)
     update()
     window.addEventListener('scroll', update)
     window.addEventListener('resize', update)
     return () => {
+      observer.disconnect()
       window.removeEventListener('scroll', update)
       window.removeEventListener('resize', update)
       Native.frames({ rects: [] })
     }
-  }, [items, view])
-  const show = useCallback((id: string) => {
-    setMarked(id)
-    setTimeout(() => setMarked((old) => (old === id ? '' : old)), 2000)
-  }, [])
+  }, [items, view, large, on, issue, ahead])
   const receive = useCallback(
     async (s: State, signal: AbortSignal) => {
       setOnline(true)
@@ -199,6 +259,7 @@ export default function Gallery({ pair, settings, notify, revoked, days, connect
   async function manual(id: string) {
     try {
       await copy(id)
+      haptic()
       setView(undefined)
       show(id)
       notify('클립보드에 복사했어요')
@@ -224,6 +285,13 @@ export default function Gallery({ pair, settings, notify, revoked, days, connect
     permission: '절전 대기를 사용하려면 이 앱의 사진 도착 알림을 허용하세요.',
     unavailable: '푸시 연결을 확인하지 못해 실시간 수신을 유지해요.',
   }
+  const summary = sleeping
+    ? '푸시 수신 준비 완료'
+    : !online
+      ? '서버 연결 중'
+      : push.seconds > 0 && !fallback[push.mode]
+        ? '실시간 수신 · ' + Math.ceil(push.seconds / 60) + '분 남음'
+        : '실시간 수신'
   const pushDetails = sleeping
     ? '사진이 도착하면 실시간 수신을 시작해요.'
     : fallback[push.mode] ||
@@ -231,59 +299,50 @@ export default function Gallery({ pair, settings, notify, revoked, days, connect
         ? '마지막 사진을 받은 뒤 10분 동안 연결을 유지해요.'
         : '푸시 등록 상태를 확인하고 있어요.')
   const dragTimer = useRef<number | undefined>(undefined)
+  useEffect(() => () => clearTimeout(dragTimer.current), [])
   return (
     <main className="gallery">
       <header className="gallery-top">
         <div className="rail">
           <Brand />
           <div className="rail actions">
-            <div className="rail toggler">
-              <span>수신 {on ? 'ON' : 'OFF'}</span>
-              <Toggle label="수신" on={on} change={toggle} />
-            </div>
+            <button className="peer" onClick={token ? settings : connect}>
+              <Status live={(online || sleeping) && on}>
+                {!token
+                  ? '기기 연결'
+                  : !on
+                    ? '수신 중지'
+                    : sleeping
+                      ? '절전 대기'
+                      : online
+                        ? pair.peer + ' 연결됨'
+                        : '연결 중…'}
+              </Status>
+            </button>
+            {android && token && on && (
+              <div className="push-info">
+                <button aria-expanded={details} aria-label="수신 정보" onClick={() => setDetails(!details)}>
+                  <span>{summary} </span>
+                  <ChevronDown size={16} />
+                </button>
+              </div>
+            )}
+            <Toggle label="수신" on={on} change={toggle} />
             <button className="icon" aria-label="설정" onClick={settings}>
-              <Settings size={22} />
+              <Settings size={21} />
             </button>
           </div>
         </div>
-      </header>
-      <section className="stream">
-        <div className="rail stream-title">
-          <h1>
-            내 갤러리 <em>{items.length}</em>
-          </h1>
-          <button className="link" onClick={token ? settings : connect}>
-            <Status live={(online || sleeping) && on}>
-              {!token
-                ? '기기 연결'
-                : !on
-                  ? '수신 중지'
-                  : sleeping
-                    ? '절전 대기'
-                    : online
-                      ? pair.peer + ' 연결됨'
-                      : '연결 중…'}
-            </Status>
-          </button>
-        </div>
-        {android && token && on && (
-          <aside className={'push-info' + (sleeping ? ' idle' : '')}>
+        {android && token && on && (details || fallback[push.mode]) && (
+          <aside className="push-summary">
             <div>
-              <strong>
-                {sleeping
-                  ? '푸시 수신 준비 완료'
-                  : !online
-                    ? '서버 연결 중'
-                    : push.seconds > 0 && !fallback[push.mode]
-                      ? '실시간 수신 · ' + Math.ceil(push.seconds / 60) + '분 남음'
-                      : '실시간 수신'}
-              </strong>
+              <p className="compact-info">{summary}</p>
               <p>{pushDetails}</p>
-            </div>
-            <div className="push-actions">
-              {push.lastWake > 0 && (
+              {details && push.lastWake > 0 && (
                 <small>최근 푸시 {new Date(push.lastWake).toLocaleTimeString('ko')}</small>
               )}
+            </div>
+            <div className="push-actions">
               <button
                 className="secondary"
                 onClick={async () => {
@@ -301,6 +360,47 @@ export default function Gallery({ pair, settings, notify, revoked, days, connect
             </div>
           </aside>
         )}
+      </header>
+      {ahead > 0 && !view && (
+        <div className="arrival">
+          <button onClick={revealNewest} aria-live="polite">
+            <ArrowUp size={16} />새 사진 {ahead}장
+          </button>
+        </div>
+      )}
+      <section className="stream">
+        <div className="rail stream-title">
+          <h1>
+            갤러리 <em>{items.length}</em>
+          </h1>
+          {items.length > 0 && (
+            <div className="rail gallery-tools">
+              <p className="hint">사진을 탭해 복사 · 시간을 탭해 확대</p>
+              <div className="density" role="group" aria-label="사진 크기">
+                <button
+                  aria-label="크게 보기"
+                  aria-pressed={large}
+                  onClick={() => {
+                    localStorage.gallerySize = 'large'
+                    setLarge(true)
+                  }}
+                >
+                  <GridIcon size={2} />
+                </button>
+                <button
+                  aria-label="작게 보기"
+                  aria-pressed={!large}
+                  onClick={() => {
+                    localStorage.gallerySize = 'small'
+                    setLarge(false)
+                  }}
+                >
+                  <GridIcon size={3} />
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
         {issue && <p role="alert">{issue}</p>}
         {!items.length ? (
           <div className="empty">
@@ -325,9 +425,8 @@ export default function Gallery({ pair, settings, notify, revoked, days, connect
           </div>
         ) : (
           <>
-            <p className="hint">탭해서 복사하거나 필기앱으로 끌어 놓으세요.</p>
-            <div className="grid">
-              {items.map((p) => (
+            <div className={'grid ' + (large ? 'large' : 'small')}>
+              {items.slice(ahead).map((p, i) => (
                 <article key={p.id} className={'tile ' + (marked === p.id ? 'marked' : '')}>
                   <button
                     className="photo"
@@ -335,13 +434,15 @@ export default function Gallery({ pair, settings, notify, revoked, days, connect
                     data-photo={p.pending ? undefined : p.id}
                     aria-label={p.pending ? '사진 수신 중' : '사진 복사'}
                     onClick={() => manual(p.id)}
-                    onPointerDown={() => {
-                      if (android)
+                    onPointerDown={(event) => {
+                      clearTimeout(dragTimer.current)
+                      if (android && !p.pending && event.isPrimary)
                         dragTimer.current = window.setTimeout(
                           () => Native.drag({ id: p.id }).catch(() => notify('사진을 탭해 복사하세요.')),
                           500,
                         )
                     }}
+                    onPointerLeave={() => clearTimeout(dragTimer.current)}
                     onPointerUp={() => clearTimeout(dragTimer.current)}
                     onPointerCancel={() => clearTimeout(dragTimer.current)}
                     onContextMenu={(e) => {
@@ -366,41 +467,31 @@ export default function Gallery({ pair, settings, notify, revoked, days, connect
                       </span>
                     ) : null}
                   </button>
-                  {!p.pending && (
-                    <div className="rail caption">
-                      <time>
-                        {new Date(p.at).toLocaleString('ko-KR', {
-                          month: 'numeric',
-                          day: 'numeric',
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })}
-                      </time>
-                      <button className="icon" aria-label="확대 보기" onClick={() => setView(p)}>
-                        <Expand size={17} />
+                  <div className="rail caption">
+                    {p.pending ? (
+                      <PhotoTime at={p.at} />
+                    ) : (
+                      <button aria-label="확대 보기" onClick={() => setView(p)}>
+                        <PhotoTime at={p.at} newest={i === 0 && ahead === 0} />
+                        <Expand size={16} />
                       </button>
-                    </div>
-                  )}
+                    )}
+                  </div>
                 </article>
               ))}
             </div>
           </>
         )}
       </section>
-      {view && (
-        <Sheet wide title="사진 보기" close={() => setView(undefined)}>
-          <img className="full" src={view.src} alt="수신 사진 확대" />
-          <div className="rail viewer-actions">
-            <button className="secondary danger" onClick={() => remove(view)}>
-              <Trash2 size={18} />
-              삭제
-            </button>
-            <button className="primary" onClick={() => manual(view.id)}>
-              <Clipboard size={18} />
-              복사하기
-            </button>
-          </div>
-        </Sheet>
+      {index >= 0 && (
+        <PhotoViewer
+          photos={photos}
+          index={index}
+          select={setView}
+          close={() => setView(undefined)}
+          copy={manual}
+          remove={remove}
+        />
       )}
     </main>
   )

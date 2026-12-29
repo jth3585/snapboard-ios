@@ -1,11 +1,25 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent } from 'react'
-import { Check, History, ImagePlus, RefreshCw, Settings, SlidersHorizontal } from 'lucide-react'
+import {
+  CircleCheck,
+  CircleAlert,
+  Clock,
+  LoaderCircle,
+  ChevronRight,
+  Images,
+  Send,
+  History,
+  ImagePlus,
+  RefreshCw,
+  Settings,
+  SlidersHorizontal,
+} from 'lucide-react'
 import { APIError, request, useWatch, type State } from './api'
 import {
   Native,
   device,
   base64,
   exportPhoto,
+  haptic,
   native,
   previewURL,
   recent,
@@ -16,8 +30,10 @@ import {
   type Job,
 } from './platform'
 import { Sheet, Status, Toggle, useCamera, type Connected } from './ui'
+import { useTransient } from './feedback'
 import { frame, thumb, compress, photoId } from './capture'
 import { usePhoneCamera, type PhotoPair } from './phoneCamera'
+import { BoardGuide, BoardModes } from './board/Finder'
 
 const labels = {
   sending: '전송 중…',
@@ -27,11 +43,26 @@ const labels = {
   saved: '태블릿 갤러리에 저장됨',
   direct: 'iPhone 클립보드에 복사됨',
 }
+const indicators = {
+  copied: CircleCheck,
+  direct: CircleCheck,
+  saved: Images,
+  failed: CircleAlert,
+  sending: LoaderCircle,
+  sent: Clock,
+  ready: Send,
+  preparing: LoaderCircle,
+  error: CircleAlert,
+}
+function JobIcon({ status }: { status: Job['status'] }) {
+  const Icon = indicators[status]
+  return <Icon aria-hidden="true" size={16} className={status === 'sending' ? 'spin' : ''} />
+}
 const seconds = (ms: number) => (ms / 1000).toFixed(1) + '초'
 export default function Sender({ pair, settings, revoked, notify }: Connected) {
   const { token } = pair
-  const [zoom, setZoom] = useState(1),
-    [focus, setFocus] = useState<{ x: number; y: number }>()
+  const [zoom, setZoom] = useState(1)
+  const [focus, setFocus] = useTransient<{ x: number; y: number; key: number }>(800)
   const phone = usePhoneCamera(zoom)
   const { video, ready: webReady, fallback } = useCamera(!phone.enabled)
   const ready = phone.enabled ? phone.ready : webReady
@@ -52,7 +83,10 @@ export default function Sender({ pair, settings, revoked, notify }: Connected) {
   const [direct, setDirect] = useState(canUseHandoff && localStorage.direct === '1')
   const [jobs, setJobs] = useState<Job[]>([])
   const [loadedToken, setLoadedToken] = useState('')
-  const [flash, setFlash] = useState(false)
+  const [captureId, setCaptureId] = useState('')
+  const [grid, setGrid] = useState(localStorage.cameraGrid === '1')
+  const [flash, setFlash] = useTransient<string>(280)
+  const [processing, setProcessing] = useState<string[]>([])
   const [aspect, setAspect] = useState(0.75)
   const picker = useRef<HTMLInputElement>(null)
   const all = useRef(new Map<string, Job>())
@@ -125,14 +159,21 @@ export default function Sender({ pair, settings, revoked, notify }: Connected) {
     },
     [record, token],
   )
+  const retries = useRef(new Set<string>())
   const retry = useCallback(
     (j: Job) => {
+      if (retries.current.has(j.id)) return
+      retries.current.add(j.id)
       chain.current = chain.current
         .then(async () => {
           await Promise.all(uploading.current)
-          await send(j)
+          const latest = all.current.get(j.id)
+          if (latest?.full) await send(latest)
         })
         .catch(() => notify('전송 내역을 저장할 공간이 부족해요.'))
+        .finally(() => {
+          retries.current.delete(j.id)
+        })
     },
     [send, notify],
   )
@@ -194,22 +235,33 @@ export default function Sender({ pair, settings, revoked, notify }: Connected) {
   )
   useWatch(direct || loadedToken !== token ? '' : token, false, onState, onError)
   function trigger() {
-    if (!ready || outstanding.current >= 3) return
+    if (!ready || !phone.board.canShoot || outstanding.current >= 3) return
     if (phone.enabled) {
       // Start exposure now, then place the result onto the ordered upload chain.
       // Catch immediately even if an earlier frame is still being uploaded.
-      take(phone.shoot().catch(() => null))
+      take(
+        phone.shoot().then(
+          (images) => {
+            if (mounted.current) haptic()
+            return images
+          },
+          () => null,
+        ),
+        true,
+      )
     } else if (video.current) {
-      take(frame(video.current, zoom))
+      take(frame(video.current, zoom), true)
+      haptic()
     }
   }
-  function take(source: HTMLCanvasElement | Promise<PhotoPair | null>) {
+  function take(source: HTMLCanvasElement | Promise<PhotoPair | null>, shutter = false) {
     outstanding.current++
     setBusy(outstanding.current >= 3)
     const id = photoId(),
       at = Date.now()
-    setFlash(true)
-    setTimeout(() => setFlash(false), 120)
+    setCaptureId(id)
+    setProcessing((ids) => [...ids, id])
+    if (shutter) setFlash(id)
     chain.current = chain.current
       .then(async () => {
         const active = uploading.current
@@ -260,6 +312,10 @@ export default function Sender({ pair, settings, revoked, notify }: Connected) {
         ),
       )
       .finally(() => {
+        // An earlier shot may finish while the newest one is still being processed.
+        setProcessing((ids) => ids.filter((value) => value !== id))
+        const result = all.current.has(id) ? '' : 'error'
+        setCaptureId((current) => (current === id ? result : current))
         outstanding.current--
         if (mounted.current) setBusy(outstanding.current >= 3)
       })
@@ -279,8 +335,7 @@ export default function Sender({ pair, settings, revoked, notify }: Connected) {
     if (phone.enabled) {
       const b = e.currentTarget.getBoundingClientRect()
       phone.focus(e.clientX - b.left, e.clientY - b.top).catch(() => notify('자동 초점을 사용하고 있어요.'))
-      setFocus({ x: e.clientX, y: e.clientY })
-      setTimeout(() => setFocus(undefined), 850)
+      setFocus({ x: e.clientX, y: e.clientY, key: e.timeStamp })
       return
     }
     const v = video.current
@@ -303,12 +358,29 @@ export default function Sender({ pair, settings, revoked, notify }: Connected) {
     track
       .applyConstraints(constraints as MediaTrackConstraints)
       .catch(() => notify('자동 초점을 사용하고 있어요.'))
-    setFocus({ x: e.clientX, y: e.clientY })
-    setTimeout(() => setFocus(undefined), 850)
+    setFocus({ x: e.clientX, y: e.clientY, key: e.timeStamp })
   }
-  const latest = jobs[0]
+  const latest = jobs.length ? jobs[0] : undefined
+  const failedCount = jobs.filter((j) => j.status === 'failed').length
+  const status =
+    captureId === 'error'
+      ? 'error'
+      : captureId && captureId !== latest?.id
+        ? 'preparing'
+        : (latest?.status ?? 'ready')
+  const preparing = processing.filter((id) => !all.current.has(id)).length
+  const inFlight = preparing + jobs.filter((j) => j.status === 'sending' || j.status === 'sent').length
+  const Indicator = indicators[status]
+  const message =
+    status === 'error'
+      ? '다시 촬영해 주세요'
+      : status === 'preparing'
+        ? '사진 처리 중…'
+        : status === 'ready'
+          ? '촬영 후 자동 전송'
+          : labels[status]
   return (
-    <main className="camera">
+    <main className="camera" data-smart={phone.board.available}>
       <div className="cam-top rail">
         <button className="icon" aria-label="촬영 옵션" onClick={() => setMenu('options')}>
           <SlidersHorizontal />
@@ -354,10 +426,25 @@ export default function Sender({ pair, settings, revoked, notify }: Connected) {
           </span>
         )}
         {fallback}
-        {focus && <div className="focus" style={{ top: focus.y, left: focus.x }} />}
-        {flash && <div className="flash" />}
+        {ready && grid && <div className="camera-grid" aria-hidden="true" />}
+        {phone.board.available && <BoardGuide board={phone.board} view={phone.view} />}
+        {focus && (
+          <div
+            className="focus"
+            key={focus.key}
+            aria-hidden="true"
+            style={{ top: focus.y, left: focus.x }}
+          />
+        )}
+        {flash && <div className="flash" key={flash} aria-hidden="true" />}
         {ready && (
-          <div className="zooms" onClick={(e) => e.stopPropagation()}>
+          <div
+            className="zooms"
+            role="group"
+            aria-label="배율"
+            data-zoom={zoom}
+            onClick={(e) => e.stopPropagation()}
+          >
             {[1, 1.5, 2, 3].map((z) => (
               <button key={z} onClick={() => setZoom(z)} aria-pressed={zoom === z}>
                 {z}×
@@ -366,16 +453,53 @@ export default function Sender({ pair, settings, revoked, notify }: Connected) {
           </div>
         )}
       </div>
+      {phone.board.available && <BoardModes board={phone.board} />}
       <div className="cam-bottom">
-        <button className="feedback" onClick={() => setMenu('recent')} aria-live="polite">
-          {latest && ['copied', 'direct'].includes(latest.status) && <Check size={17} />}
-          {latest ? labels[latest.status] : '촬영하면 바로 전송돼요'}
+        <button
+          className="feedback"
+          data-state={status}
+          onClick={() => setMenu('recent')}
+          aria-live="polite"
+        >
+          <span className="receipt-icon" key={status}>
+            <Indicator className={status === 'preparing' || status === 'sending' ? 'spin' : ''} size={17} />
+          </span>
+          {message}
+          <ChevronRight size={16} />
         </button>
         <div className="rail shutter-row">
-          <button className="recent-btn icon" aria-label="최근 전송 내역" onClick={() => setMenu('recent')}>
-            {latest ? <img src={previewURL(latest.id, latest.preview)} alt="" /> : <History />}
+          <button
+            className="recent-btn icon"
+            data-state={status}
+            data-stacked={jobs.length > 1}
+            aria-label="최근 전송 내역"
+            aria-description={
+              failedCount
+                ? '전송 실패 ' + failedCount + '장'
+                : inFlight
+                  ? '처리 또는 수신 대기 ' + inFlight + '장'
+                  : undefined
+            }
+            onClick={() => setMenu('recent')}
+          >
+            {latest ? (
+              <img key={latest.id} src={previewURL(latest.id, latest.preview)} alt="" />
+            ) : (
+              <History />
+            )}
+            {failedCount > 0 ? (
+              <span className="failure-count">{failedCount}</span>
+            ) : inFlight > 1 ? (
+              <span className="failure-count queued-count">{inFlight}</span>
+            ) : null}
           </button>
-          <button className="shutter" aria-label="촬영" disabled={!ready || busy} onClick={trigger} />
+          <button
+            className="shutter"
+            data-pressed={!!flash}
+            aria-label="촬영"
+            disabled={!ready || busy || !phone.board.canShoot}
+            onClick={trigger}
+          ></button>
           <button className="icon" aria-label="사진 선택" onClick={() => picker.current?.click()}>
             <ImagePlus />
           </button>
@@ -404,6 +528,17 @@ export default function Sender({ pair, settings, revoked, notify }: Connected) {
               }}
             />
           </div>
+          <div className="setting">
+            <span>촬영 격자선</span>
+            <Toggle
+              label="촬영 격자선"
+              on={grid}
+              change={() => {
+                localStorage.cameraGrid = grid ? '0' : '1'
+                setGrid(!grid)
+              }}
+            />
+          </div>
           {canUseHandoff && (
             <>
               <div className="setting">
@@ -427,7 +562,15 @@ export default function Sender({ pair, settings, revoked, notify }: Connected) {
       )}
       {menu === 'recent' && (
         <Sheet title="최근 전송 내역" close={() => setMenu(undefined)}>
-          {!jobs.length && <p>아직 보낸 사진이 없어요.</p>}
+          {preparing > 0 ? (
+            <p className="preparing">
+              <LoaderCircle className="spin" size={16} />
+              사진 {preparing}장 처리 중…
+            </p>
+          ) : (
+            !jobs.length && <p>아직 보낸 사진이 없어요.</p>
+          )}
+          {failedCount > 0 && <p className="retry-note">전송하지 못한 사진이 {failedCount}장 있어요.</p>}
           {jobs.some((j) => j.ackMs !== undefined) && (
             <details className="transfer-guide">
               <summary>수신 확인 시간은 어떻게 재나요?</summary>
@@ -442,10 +585,13 @@ export default function Sender({ pair, settings, revoked, notify }: Connected) {
             </details>
           )}
           {jobs.map((j) => (
-            <div className="job" key={j.id}>
+            <div className="job" key={j.id} data-state={j.status}>
               <img src={previewURL(j.id, j.preview)} alt="" />
               <div>
-                {labels[j.status]}
+                <strong className="receipt" data-state={j.status}>
+                  <JobIcon status={j.status} />
+                  {labels[j.status]}
+                </strong>
                 <small>
                   {j.error || new Date(j.at).toLocaleTimeString('ko')}
                   {j.ackMs !== undefined && ' · 수신 확인 ' + seconds(j.ackMs)}
